@@ -46,7 +46,7 @@ struct CommitWindowView: View {
     @State private var amend: Bool = false
     @State private var allowEmpty: Bool = false
     @State private var primaryActionMode: CommitActionMode = CommitActionMode.loadSaved()
-    @State private var showUntracked: Bool = true
+    @State private var showUntracked: Bool = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences.commitShowUntracked
     @State private var filterText: String = ""
     @State private var selectedChangelistID: UUID? = nil
 
@@ -58,6 +58,8 @@ struct CommitWindowView: View {
     @State private var recentMessages: [String] = []
     @State private var isLoading: Bool = false
     @State private var isSubmitting: Bool = false
+    @State private var hasInitializedSelection: Bool = false
+    @State private var lastObservedSnapshotStatuses: [String: VcsFileStatus]?
 
     private var filteredItems: [VcsStatusItem] {
         items.filter { item in
@@ -310,6 +312,14 @@ struct CommitWindowView: View {
                         ))
 
                         Toggle(L("Show untracked files", "显示未跟踪文件"), isOn: $showUntracked)
+                            .onChange(of: showUntracked) { newValue in
+                                let current = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences.commitShowUntracked
+                                if current != newValue {
+                                    AppContainer.shared.repositoryManager.updatePreferences { prefs in
+                                        prefs.commitShowUntracked = newValue
+                                    }
+                                }
+                            }
 
                         Spacer()
 
@@ -403,9 +413,24 @@ struct CommitWindowView: View {
             .padding(.vertical, 10)
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .task { await reload() }
+        .task {
+            lastObservedSnapshotStatuses = AppContainer.shared.storage.loadStatusSnapshot(for: repoPath)?.fileStatuses
+            await reload(notifyStatusEngine: true)
+        }
         .onDisappear {
             AppContainer.shared.triggerRefresh(repoPath: repoPath)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppConstants.DistributedNotification.statusDidUpdate.cfName)) { note in
+            let normRepo = PathUtils.normalize(repoPath)
+            if let rawUpdated = note.userInfo?["repoPath"] as? String,
+               PathUtils.normalize(rawUpdated) != normRepo {
+                return
+            }
+            let latestStatuses = AppContainer.shared.storage.loadStatusSnapshot(for: normRepo)?.fileStatuses
+            if latestStatuses != lastObservedSnapshotStatuses {
+                lastObservedSnapshotStatuses = latestStatuses
+                Task { await reload(notifyStatusEngine: false) }
+            }
         }
     }
 
@@ -445,8 +470,12 @@ struct CommitWindowView: View {
                 message: rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected items?", "确定要复原所选 %d 项吗？"), rows.count)
             ) else { return }
             Task {
-                _ = try? await AppContainer.shared.gitProvider.revert(repoPath: repoPath, paths: targets)
-                await reload()
+                do {
+                    _ = try await AppContainer.shared.gitProvider.revert(repoPath: repoPath, paths: targets)
+                } catch {
+                    AlertHelper.showError(error)
+                }
+                await reload(notifyStatusEngine: true)
             }
         case .delete(let rows):
             let targets = rows.map(\.absolutePath)
@@ -455,8 +484,12 @@ struct CommitWindowView: View {
                 message: rows.count == 1 ? rows[0].relativePath : String(format: L("Remove %d selected files from Git and disk?", "确定从 Git 和工作区删除所选 %d 个文件吗？"), rows.count)
             ) else { return }
             Task {
-                _ = try? await AppContainer.shared.gitProvider.remove(repoPath: repoPath, paths: targets, keepLocal: false)
-                await reload()
+                do {
+                    _ = try await AppContainer.shared.gitProvider.remove(repoPath: repoPath, paths: targets, keepLocal: false)
+                } catch {
+                    AlertHelper.showError(error)
+                }
+                await reload(notifyStatusEngine: true)
             }
         case .addToIgnore(let rows):
             AppContainer.shared.windowCoordinator.dispatch(action: .addToIgnore, repoPath: repoPath, targetDir: repoPath, selectedPaths: rows.map(\.absolutePath))
@@ -475,7 +508,7 @@ struct CommitWindowView: View {
         }
     }
 
-    private func reload() async {
+    private func reload(notifyStatusEngine: Bool = true) async {
         isLoading = true
         defer { isLoading = false }
 
@@ -484,12 +517,18 @@ struct CommitWindowView: View {
         recentMessages = AppContainer.shared.recentHistoryStore.load().commitMessages
 
         let prefs = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences
-        showUntracked = prefs.commitShowUntracked
+        if showUntracked != prefs.commitShowUntracked {
+            showUntracked = prefs.commitShowUntracked
+        }
 
         do {
             let res = try await AppContainer.shared.gitProvider.status(
                 repoPath: repoPath,
                 options: VcsStatusOptions(includeIgnored: false, includeUntracked: true, includeLineStats: true)
+            )
+            let previousStatusByPath = Dictionary(
+                items.map { ($0.relativePath, $0.status) },
+                uniquingKeysWith: { first, _ in first }
             )
             branchName = res.branchName
             upstreamBranch = res.upstreamBranch
@@ -497,19 +536,44 @@ struct CommitWindowView: View {
             behindCount = res.behindCount
             repoState = res.repoState
             items = res.items
-            AppContainer.shared.triggerRefresh(repoPath: repoPath)
+            if notifyStatusEngine {
+                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+            }
 
-            if selectedPaths.isEmpty {
-                let normRepo = PathUtils.normalize(repoPath)
-                let preSet = Set(preselectedPaths.map { PathUtils.normalize($0) })
+            let normRepo = PathUtils.normalize(repoPath)
+            let preSet = Set(preselectedPaths.map { PathUtils.normalize($0) })
+            let matchesPreselection: (VcsStatusItem) -> Bool = { item in
                 if preSet.isEmpty || preSet.contains(normRepo) {
-                    selectedPaths = Set(items.filter { $0.status != .untracked }.map(\.relativePath))
-                } else {
-                    selectedPaths = Set(items.filter { item in
-                        preSet.contains(item.absolutePath)
-                        || (item.status != .untracked && preSet.contains { PathUtils.isPath(item.absolutePath, insideOrEqualTo: $0) })
-                    }.map(\.relativePath))
+                    return item.status != .untracked
                 }
+                return preSet.contains(item.absolutePath)
+                    || (item.status != .untracked && preSet.contains { PathUtils.isPath(item.absolutePath, insideOrEqualTo: $0) })
+            }
+
+            let validPaths = Set(res.items.map(\.relativePath))
+            highlightedPaths = highlightedPaths.intersection(validPaths)
+
+            if !hasInitializedSelection {
+                selectedPaths = Set(res.items.filter(matchesPreselection).map(\.relativePath))
+                hasInitializedSelection = true
+            } else {
+                var nextSelected = selectedPaths.intersection(validPaths)
+                for item in res.items {
+                    let rel = item.relativePath
+                    let oldStatus = previousStatusByPath[rel]
+                    if item.status == .untracked {
+                        if oldStatus != nil && oldStatus != .untracked {
+                            nextSelected.remove(rel)
+                        }
+                    } else if oldStatus == nil {
+                        if matchesPreselection(item) {
+                            nextSelected.insert(rel)
+                        }
+                    } else if oldStatus == .untracked {
+                        nextSelected.insert(rel)
+                    }
+                }
+                selectedPaths = nextSelected
             }
         } catch {
             AlertHelper.showError(error)

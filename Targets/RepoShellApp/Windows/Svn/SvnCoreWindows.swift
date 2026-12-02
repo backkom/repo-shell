@@ -19,13 +19,16 @@ struct SvnCommitWindowView: View {
     @State private var changelists: [Changelist] = []
     @State private var activeChangelist: String = "__all__"
     @State private var pathFilter: String = ""
-    @State private var showUntracked: Bool = true
+    @State private var showUntracked: Bool = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences.commitShowUntracked
     @State private var message: String = ""
     @State private var keepLocks: Bool = false
     @State private var keepChangelists: Bool = false
     @State private var isLoading: Bool = false
     @State private var recentMessages: [String] = []
     @State private var hiddenPatterns: [String] = []
+    @State private var hasInitializedSelection: Bool = false
+    @State private var refreshTask: Task<Void, Never>?
+    @State private var lastObservedSnapshotStatuses: [String: VcsFileStatus]?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -217,6 +220,14 @@ struct SvnCommitWindowView: View {
                         ))
 
                         Toggle(L("Show unversioned files", "显示未版本控制文件"), isOn: $showUntracked)
+                            .onChange(of: showUntracked) { newValue in
+                                let current = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences.commitShowUntracked
+                                if current != newValue {
+                                    AppContainer.shared.repositoryManager.updatePreferences { prefs in
+                                        prefs.commitShowUntracked = newValue
+                                    }
+                                }
+                            }
 
                         Spacer()
 
@@ -268,9 +279,26 @@ struct SvnCommitWindowView: View {
             .padding(.vertical, 10)
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .onAppear(perform: refresh)
+        .onAppear {
+            lastObservedSnapshotStatuses = AppContainer.shared.storage.loadStatusSnapshot(for: repoPath)?.fileStatuses
+            refresh(notifyStatusEngine: true)
+        }
         .onDisappear {
+            refreshTask?.cancel()
+            refreshTask = nil
             AppContainer.shared.triggerRefresh(repoPath: repoPath)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppConstants.DistributedNotification.statusDidUpdate.cfName)) { note in
+            let normRepo = PathUtils.normalize(repoPath)
+            if let rawUpdated = note.userInfo?["repoPath"] as? String,
+               PathUtils.normalize(rawUpdated) != normRepo {
+                return
+            }
+            let latestStatuses = AppContainer.shared.storage.loadStatusSnapshot(for: normRepo)?.fileStatuses
+            if latestStatuses != lastObservedSnapshotStatuses {
+                lastObservedSnapshotStatuses = latestStatuses
+                refresh(notifyStatusEngine: false)
+            }
         }
     }
 
@@ -389,18 +417,26 @@ struct SvnCommitWindowView: View {
         }
     }
 
-    private func refresh() {
+    private func refresh(notifyStatusEngine: Bool = true) {
+        refreshTask?.cancel()
         isLoading = true
         changelists = AppContainer.shared.changelistStore.load(for: repoPath)
         hiddenPatterns = AppContainer.shared.hiddenFilesStore.loadRules(for: repoPath)
         recentMessages = AppContainer.shared.recentHistoryStore.load().svnCommitMessages
         let prefs = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences
-        showUntracked = prefs.commitShowUntracked
+        if showUntracked != prefs.commitShowUntracked {
+            showUntracked = prefs.commitShowUntracked
+        }
 
-        Task {
-            defer { isLoading = false }
+        refreshTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    isLoading = false
+                }
+            }
             do {
                 let info = try await AppContainer.shared.svnProvider.info(target: repoPath, workingDirectory: repoPath)
+                guard !Task.isCancelled else { return }
                 repoURL = info.url
                 wcRevision = info.revision
                 branchLabel = info.formattedBranchName
@@ -410,28 +446,63 @@ struct SvnCommitWindowView: View {
                     includeIgnored: false,
                     includeUntracked: true
                 )
+                guard !Task.isCancelled else { return }
                 let committable = detailed.items.filter {
                     let st = $0.item.status
                     return st != .normal && st != .ignored && st != .external
                 }
+
+                let previousStatusByPath = Dictionary(
+                    self.items.map { ($0.item.relativePath, $0.item.status) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 self.items = committable
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                if notifyStatusEngine {
+                    AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                }
 
                 let normRepo = PathUtils.normalize(repoPath)
                 let preSet = Set(preselectedPaths.map { PathUtils.normalize($0) })
-                if preSet.isEmpty || preSet.contains(normRepo) {
-                    self.selectedPaths = Set(committable.filter { $0.item.status != .untracked }.map(\.item.relativePath))
-                } else {
-                    let matched = committable.filter { entry in
-                        preSet.contains(entry.item.absolutePath)
+                let matchesPreselection: (SvnDetailedStatusItem) -> Bool = { entry in
+                    if preSet.isEmpty || preSet.contains(normRepo) {
+                        return entry.item.status != .untracked
+                    }
+                    return preSet.contains(entry.item.absolutePath)
                         || (entry.item.status != .untracked && preSet.contains { sel in
                             PathUtils.isPath(entry.item.absolutePath, insideOrEqualTo: sel)
                         })
+                }
+
+                let validPaths = Set(committable.map(\.item.relativePath))
+                self.highlightedPaths = self.highlightedPaths.intersection(validPaths)
+
+                if !hasInitializedSelection {
+                    self.selectedPaths = Set(committable.filter(matchesPreselection).map(\.item.relativePath))
+                    self.hasInitializedSelection = true
+                } else {
+                    var nextSelected = self.selectedPaths.intersection(validPaths)
+                    for entry in committable {
+                        let rel = entry.item.relativePath
+                        let newStatus = entry.item.status
+                        let oldStatus = previousStatusByPath[rel]
+                        if newStatus == .untracked {
+                            if oldStatus != nil && oldStatus != .untracked {
+                                nextSelected.remove(rel)
+                            }
+                        } else if oldStatus == nil {
+                            if matchesPreselection(entry) {
+                                nextSelected.insert(rel)
+                            }
+                        } else if oldStatus == .untracked {
+                            nextSelected.insert(rel)
+                        }
                     }
-                    self.selectedPaths = Set(matched.map(\.item.relativePath))
+                    self.selectedPaths = nextSelected
                 }
             } catch {
-                AlertHelper.showError(error)
+                if !Task.isCancelled {
+                    AlertHelper.showError(error)
+                }
             }
         }
     }
@@ -441,13 +512,18 @@ struct SvnCommitWindowView: View {
             title: L("SVN Revert", "SVN 复原"),
             repoPath: repoPath
         ) { onLine in
-            let res = try await AppContainer.shared.svnProvider.revert(
-                repoPath: repoPath,
-                paths: paths,
-                onOutputLine: { line, _ in onLine(line) }
-            )
-            await MainActor.run { refresh() }
-            return res
+            do {
+                let res = try await AppContainer.shared.svnProvider.revert(
+                    repoPath: repoPath,
+                    paths: paths,
+                    onOutputLine: { line, _ in onLine(line) }
+                )
+                await MainActor.run { refresh(notifyStatusEngine: true) }
+                return res
+            } catch {
+                await MainActor.run { refresh(notifyStatusEngine: true) }
+                throw error
+            }
         }
     }
 
