@@ -14,8 +14,14 @@ struct CommitFileRow: Identifiable, Equatable {
     let isDirectory: Bool
     let detailText: String
     let tooltipText: String
+    var displayPath: String? = nil
     var stagedText: String = ""
     var sizeText: String = ""
+
+    var visiblePath: String {
+        if let displayPath, !displayPath.isEmpty { return displayPath }
+        return relativePath
+    }
 }
 
 enum CommitFileContextAction {
@@ -457,8 +463,8 @@ struct CommitFilesTableView: NSViewRepresentable {
                     v.identifier = id
                     return v
                 }()
-                cell.iconView.image = SharedFileIconCache.icon(forPath: item.relativePath, isDirectory: item.isDirectory)
-                cell.label.stringValue = item.relativePath
+                cell.iconView.image = SharedFileIconCache.icon(forPath: item.visiblePath, isDirectory: item.isDirectory)
+                cell.label.stringValue = item.visiblePath
                 cell.toolTip = item.tooltipText
                 cell.normalTextColor = rowColor
                 return cell
@@ -536,37 +542,54 @@ struct CommitFilesTableView: NSViewRepresentable {
 
         // MARK: - Actions & Keyboard
 
-        private func toggleCheck(path: String, isOn: Bool) {
-            var updated = parent.checkedPaths
-            if isOn {
-                updated.insert(path)
-            } else {
-                updated.remove(path)
+        private func selectedRowPaths(in table: NSTableView) -> (indexes: IndexSet, paths: [String]) {
+            let indexes = table.selectedRowIndexes
+            let paths = indexes.compactMap { idx -> String? in
+                guard idx >= 0, idx < displayedRows.count else { return nil }
+                return displayedRows[idx].relativePath
             }
-            lastCheckedSnapshot = updated
-            parent.checkedPaths = updated
+            return (indexes, paths)
         }
 
-        func handleSpaceToggle() {
-            guard let table = tableView else { return }
-            let selectedRows = table.selectedRowIndexes.compactMap { idx -> CommitFileRow? in
-                guard idx >= 0, idx < displayedRows.count else { return nil }
-                return displayedRows[idx]
-            }
-            guard !selectedRows.isEmpty else { return }
-
-            let allChecked = selectedRows.allSatisfy { parent.checkedPaths.contains($0.relativePath) }
+        private func applyCheckState(_ isOn: Bool, to paths: [String], reloadRows rowIndexes: IndexSet? = nil) {
             var updated = parent.checkedPaths
-            for row in selectedRows {
-                if allChecked {
-                    updated.remove(row.relativePath)
+            for path in paths {
+                if isOn {
+                    updated.insert(path)
                 } else {
-                    updated.insert(row.relativePath)
+                    updated.remove(path)
                 }
             }
             lastCheckedSnapshot = updated
             parent.checkedPaths = updated
-            table.reloadData(forRowIndexes: table.selectedRowIndexes, columnIndexes: IndexSet(integer: 0))
+            if let table = tableView,
+               let rowIndexes,
+               !rowIndexes.isEmpty {
+                let checkCol = table.column(withIdentifier: NSUserInterfaceItemIdentifier("check"))
+                if checkCol >= 0 {
+                    table.reloadData(forRowIndexes: rowIndexes, columnIndexes: IndexSet(integer: checkCol))
+                }
+            }
+        }
+
+        private func toggleCheck(path: String, isOn: Bool) {
+            if let table = tableView {
+                let selection = selectedRowPaths(in: table)
+                if selection.paths.count > 1, selection.paths.contains(path) {
+                    applyCheckState(isOn, to: selection.paths, reloadRows: selection.indexes)
+                    return
+                }
+            }
+            applyCheckState(isOn, to: [path])
+        }
+
+        func handleSpaceToggle() {
+            guard let table = tableView else { return }
+            let selection = selectedRowPaths(in: table)
+            guard !selection.paths.isEmpty else { return }
+
+            let allChecked = selection.paths.allSatisfy { parent.checkedPaths.contains($0) }
+            applyCheckState(!allChecked, to: selection.paths, reloadRows: selection.indexes)
         }
 
         func handleReturnOpen() {
@@ -685,17 +708,11 @@ struct CommitFilesTableView: NSViewRepresentable {
             if let first = menuTargetRows.first { parent.onContextAction(.diffPrevious(first)) }
         }
         @objc private func ctxToggleCheck() {
-            let allChecked = menuTargetRows.allSatisfy { parent.checkedPaths.contains($0.relativePath) }
-            var updated = parent.checkedPaths
-            for row in menuTargetRows {
-                if allChecked { updated.remove(row.relativePath) }
-                else { updated.insert(row.relativePath) }
-            }
-            lastCheckedSnapshot = updated
-            parent.checkedPaths = updated
-            if let table = tableView, !displayedRows.isEmpty {
-                table.reloadData(forRowIndexes: IndexSet(0..<displayedRows.count), columnIndexes: IndexSet(integer: 0))
-            }
+            let targetPaths = menuTargetRows.map(\.relativePath)
+            guard !targetPaths.isEmpty else { return }
+            let allChecked = targetPaths.allSatisfy { parent.checkedPaths.contains($0) }
+            let reloadIndexes = displayedRows.isEmpty ? nil : IndexSet(0..<displayedRows.count)
+            applyCheckState(!allChecked, to: targetPaths, reloadRows: reloadIndexes)
         }
         @objc private func ctxShowLog() {
             if let first = menuTargetRows.first { parent.onContextAction(.showLog(first)) }

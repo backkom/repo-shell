@@ -181,4 +181,67 @@ final class SvnProviderIntegrationTests: XCTestCase {
         XCTAssertEqual(snapshot.vcsType, .svn)
         XCTAssertTrue(snapshot.branchName.hasPrefix("trunk (r"))
     }
+
+    func testPartialCommitWithCheckedDirectoryAndAutoAddDirDoesNotCommitUncheckedFiles() async throws {
+        guard (try? SvnExecutableResolver.resolve(preferences: AppPreferences())) != nil,
+              SvnExecutableResolver.resolveSvnadmin() != nil else {
+            throw XCTSkip("svn or svnadmin executable not found")
+        }
+
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let provider = SvnProvider()
+        let repoStorage = root.appendingPathComponent("svn-partial-repo", isDirectory: true)
+        _ = try await provider.createRepository(at: repoStorage.path)
+
+        let baseRepoURL = URL(fileURLWithPath: repoStorage.path).absoluteString
+        let cleanRepoURL = baseRepoURL.hasSuffix("/") ? String(baseRepoURL.dropLast()) : baseRepoURL
+
+        let wc = root.appendingPathComponent("wc", isDirectory: true)
+        _ = try await provider.checkout(options: SvnCheckoutOptions(url: cleanRepoURL, destinationPath: wc.path))
+
+        let dir = wc.appendingPathComponent("dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileA = wc.appendingPathComponent("a.txt")
+        let fileB = dir.appendingPathComponent("b.txt")
+        let fileC = dir.appendingPathComponent("c.txt")
+        try "1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "1\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try "1\n".write(to: fileC, atomically: true, encoding: .utf8)
+        _ = try await provider.add(repoPath: wc.path, paths: [fileA.path, dir.path])
+        _ = try await provider.svnCommit(repoPath: wc.path, paths: [wc.path], message: "init")
+        _ = try await provider.update(repoPath: wc.path)
+
+        // Modify a.txt (unchecked), dir/b.txt (checked), dir/c.txt (unchecked),
+        // props on "." (checked via "") and "dir" (checked), plus untracked dir "newdir" (checked).
+        try "2\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "2\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try "2\n".write(to: fileC, atomically: true, encoding: .utf8)
+        _ = try await provider.setProperty(repoPath: wc.path, target: wc.path, name: "test:root", value: "1")
+        _ = try await provider.setProperty(repoPath: wc.path, target: dir.path, name: "test:dir", value: "1")
+
+        let newDir = wc.appendingPathComponent("newdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
+        try "new\n".write(to: newDir.appendingPathComponent("d.txt"), atomically: true, encoding: .utf8)
+
+        _ = try await provider.svnCommit(
+            repoPath: wc.path,
+            paths: ["", "dir", "dir/b.txt", "newdir"],
+            message: "partial commit",
+            depth: .empty,
+            autoAddPaths: ["newdir"]
+        )
+
+        let remaining = try await provider.detailedStatus(repoPath: wc.path, checkRemote: false, includeIgnored: false, includeUntracked: true)
+        let remainingPaths = Set(remaining.items.filter { $0.item.status != .normal }.map { $0.item.relativePath })
+        XCTAssertEqual(remainingPaths, ["a.txt", "dir/c.txt"])
+
+        let latestLog = try await provider.svnLog(target: ".", repoPath: wc.path, limit: 1)
+        let changed = Set((latestLog.first?.changedPaths ?? []).map(\.path))
+        XCTAssertTrue(changed.contains("/dir/b.txt"))
+        XCTAssertTrue(changed.contains("/newdir/d.txt"))
+        XCTAssertFalse(changed.contains("/a.txt"))
+        XCTAssertFalse(changed.contains("/dir/c.txt"))
+    }
 }

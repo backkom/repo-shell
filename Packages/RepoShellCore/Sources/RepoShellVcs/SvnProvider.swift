@@ -233,7 +233,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         let list = paths.isEmpty ? ["."] : paths
         return list.map { raw -> String in
             if !raw.hasPrefix("/") {
-                let clean = raw == "." ? "." : raw
+                let clean = (raw.isEmpty || raw == ".") ? "." : raw
                 return clean == "." ? "." : escapePegPath(clean)
             }
             let norm = PathUtils.normalize(raw)
@@ -601,6 +601,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         paths: [String] = [],
         message: String,
         changelist: String? = nil,
+        depth: SvnDepth? = nil,
         keepLocks: Bool = false,
         keepChangelists: Bool = false,
         autoAddPaths: [String] = [],
@@ -609,9 +610,49 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         auth: SvnAuthOverrides = SvnAuthOverrides(),
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> VcsCommandResult {
+        let normRepo = PathUtils.normalize(repoPath)
+        var autoAddDirs: [String] = []
+        if depth == .empty && !autoAddPaths.isEmpty {
+            let fm = FileManager.default
+            for raw in autoAddPaths {
+                let absPath: String
+                if raw.hasPrefix("/") {
+                    absPath = PathUtils.normalize(raw)
+                } else if raw.isEmpty || raw == "." {
+                    absPath = normRepo
+                } else {
+                    absPath = PathUtils.normalize("\(normRepo)/\(raw)")
+                }
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: absPath, isDirectory: &isDir), isDir.boolValue {
+                    autoAddDirs.append(raw)
+                }
+            }
+        }
+
         if !autoAddPaths.isEmpty {
             _ = try await add(repoPath: repoPath, paths: autoAddPaths, onOutputLine: onOutputLine)
         }
+
+        // When committing with --depth empty, expand newly added descendants inside auto-added
+        // untracked directories so checking an untracked directory commits its contents too,
+        // without causing other checked directories (such as `.`) to sweep unchecked siblings.
+        var expandedAutoAddPaths = autoAddPaths
+        if depth == .empty && !autoAddDirs.isEmpty {
+            let dirStatus = try await detailedStatus(
+                repoPath: repoPath,
+                paths: autoAddDirs,
+                checkRemote: false,
+                includeIgnored: false,
+                includeUntracked: false,
+                environment: environment,
+                auth: auth
+            )
+            for entry in dirStatus.items where entry.item.status == .added {
+                expandedAutoAddPaths.append(entry.item.relativePath)
+            }
+        }
+
         if !autoDeletePaths.isEmpty {
             _ = try await remove(
                 repoPath: repoPath,
@@ -629,6 +670,9 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: msgURL) }
 
         var args = ["commit", "-F", msgURL.path, "--encoding", "UTF-8"]
+        if let depth {
+            args.append(contentsOf: ["--depth", depth.rawValue])
+        }
         if keepLocks { args.append("--no-unlock") }
         if keepChangelists { args.append("--keep-changelists") }
         if let changelist, !changelist.isEmpty {
@@ -636,7 +680,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         }
         if !paths.isEmpty {
             let resolvedCommit = resolveTargetArgs(paths, repoPath: repoPath)
-            let resolvedAutoAdd = resolveTargetArgs(autoAddPaths, repoPath: repoPath)
+            let resolvedAutoAdd = resolveTargetArgs(expandedAutoAddPaths, repoPath: repoPath)
             var merged: [String] = []
             var seen = Set<String>()
             for item in resolvedAutoAdd + resolvedCommit where seen.insert(item).inserted {

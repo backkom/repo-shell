@@ -314,6 +314,14 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
 
     public func commit(repoPath: String, options: VcsCommitOptions) async throws -> VcsCommandResult {
         let rels = relativePaths(options.paths, repoPath: repoPath)
+        if !options.paths.isEmpty && rels.isEmpty {
+            throw VcsError.commandFailed(
+                command: "git commit",
+                exitCode: 1,
+                stderr: "Selected paths could not be resolved inside repository.",
+                stdout: ""
+            )
+        }
         if options.stageSelectedPaths && !rels.isEmpty {
             // Stage additions/modifications/deletions for selected paths (`git add -A -- <paths>`)
             _ = try await runGit(repoPath: repoPath, arguments: ["add", "-A", "--"] + rels)
@@ -321,13 +329,13 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
         var args = ["commit", "-m", options.message]
         if options.amend { args.append("--amend") }
         if options.allowEmpty { args.append("--allow-empty") }
-        if !options.stageSelectedPaths && !rels.isEmpty {
+        if !rels.isEmpty {
+            // Restrict commit (including --amend) strictly to the selected paths so unrelated staged changes are not swept in.
             args.append("--")
             args.append(contentsOf: rels)
-        } else if options.stageSelectedPaths && !rels.isEmpty && !options.amend {
-            // Only commit the selected paths (do not sweep unrelated staged changes unless amending)
-            args.append("--")
-            args.append(contentsOf: rels)
+        } else if options.stageSelectedPaths && (options.amend || options.allowEmpty) {
+            // When amending or creating an empty commit with no paths selected, avoid sweeping unrelated staged changes.
+            args.append("--only")
         }
         let out = try await runGit(repoPath: repoPath, arguments: args)
         return VcsCommandResult(command: "git commit", exitCode: out.exitCode, stdout: out.stdoutString, stderr: out.stderrString)

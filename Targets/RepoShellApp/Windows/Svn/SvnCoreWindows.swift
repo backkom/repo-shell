@@ -341,6 +341,7 @@ struct SvnCommitWindowView: View {
         visibleItems.map { entry in
             let revStr = entry.revision.flatMap { $0.isEmpty ? nil : "r\($0)" } ?? ""
             let lockSuffix = entry.localLock != nil ? " 🔒" : ""
+            let displayPath = entry.item.relativePath.isEmpty ? "." : entry.item.relativePath
             return CommitFileRow(
                 relativePath: entry.item.relativePath,
                 absolutePath: entry.item.absolutePath,
@@ -349,7 +350,8 @@ struct SvnCommitWindowView: View {
                 statusDisplayText: AppContainer.shared.localized(entry.item.status.localizedLabelKey),
                 isDirectory: entry.item.isDirectory,
                 detailText: revStr + lockSuffix,
-                tooltipText: entry.item.relativePath
+                tooltipText: displayPath,
+                displayPath: displayPath
             )
         }
     }
@@ -572,6 +574,7 @@ struct SvnCommitWindowView: View {
                     paths: commitPaths,
                     message: msg,
                     changelist: nativeCl,
+                    depth: .empty,
                     keepLocks: keepLocksVal,
                     keepChangelists: keepClVal,
                     autoAddPaths: autoAdd,

@@ -219,4 +219,44 @@ final class GitProviderIntegrationTests: XCTestCase {
         XCTAssertEqual(logs[0].subject, "Base commit")
         XCTAssertEqual(logs[0].note, "QA verified")
     }
+
+    func testPartialCommitAndAmendDoNotSweepUnselectedStagedFiles() async throws {
+        let repo = tempRoot.appendingPathComponent("partial-commit-repo", isDirectory: true)
+        _ = try await provider.initRepository(at: repo.path, bare: false)
+        try await configureUser(at: repo.path)
+
+        let fileA = repo.appendingPathComponent("a.txt")
+        let fileB = repo.appendingPathComponent("b.txt")
+        let fileC = repo.appendingPathComponent("c.txt")
+        try "v1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "v1\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try "v1\n".write(to: fileC, atomically: true, encoding: .utf8)
+        _ = try await provider.commit(repoPath: repo.path, options: VcsCommitOptions(message: "init", paths: [fileA.path, fileB.path, fileC.path]))
+
+        try "v2\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "v2\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try "v2\n".write(to: fileC, atomically: true, encoding: .utf8)
+        // Pre-stage b.txt even though user will not select it in partial commits
+        _ = try await provider.add(repoPath: repo.path, paths: [fileB.path])
+
+        // 1. Normal partial commit selecting only a.txt
+        _ = try await provider.commit(repoPath: repo.path, options: VcsCommitOptions(message: "only a", paths: [fileA.path]))
+        let statusAfterFirst = try await provider.status(repoPath: repo.path)
+        XCTAssertFalse(statusAfterFirst.items.contains(where: { $0.relativePath == "a.txt" }))
+        XCTAssertTrue(statusAfterFirst.items.contains(where: { $0.relativePath == "b.txt" && $0.isStaged }))
+        XCTAssertTrue(statusAfterFirst.items.contains(where: { $0.relativePath == "c.txt" }))
+
+        // 2. Amend partial commit selecting only c.txt (must NOT sweep staged b.txt)
+        _ = try await provider.commit(repoPath: repo.path, options: VcsCommitOptions(message: "a and c", paths: [fileC.path], amend: true))
+        let statusAfterAmend = try await provider.status(repoPath: repo.path)
+        XCTAssertFalse(statusAfterAmend.items.contains(where: { $0.relativePath == "c.txt" }))
+        XCTAssertTrue(statusAfterAmend.items.contains(where: { $0.relativePath == "b.txt" && $0.isStaged }))
+
+        // 3. Amend message-only with empty paths (must NOT sweep staged b.txt)
+        _ = try await provider.commit(repoPath: repo.path, options: VcsCommitOptions(message: "a and c (msg edited)", paths: [], amend: true))
+        let statusAfterMsgAmend = try await provider.status(repoPath: repo.path)
+        XCTAssertTrue(statusAfterMsgAmend.items.contains(where: { $0.relativePath == "b.txt" && $0.isStaged }))
+        let latestLog = try await provider.log(repoPath: repo.path, query: VcsLogQuery(limit: 1))
+        XCTAssertEqual(latestLog.first?.subject, "a and c (msg edited)")
+    }
 }
