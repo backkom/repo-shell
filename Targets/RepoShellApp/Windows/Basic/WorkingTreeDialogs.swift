@@ -729,6 +729,8 @@ struct RenameWindowView: View {
 
 @MainActor
 final class TaskProgressModel: ObservableObject {
+    private static let autoCloseDefaultsKey = "reposhell.taskProgress.autoClose"
+
     let title: String
     let repoPath: String?
     let operation: @Sendable (@escaping @Sendable (String) -> Void) async throws -> VcsCommandResult
@@ -736,7 +738,11 @@ final class TaskProgressModel: ObservableObject {
     @Published var isRunning = false
     @Published var succeeded: Bool?
     @Published var outputLines: [String] = []
-    @Published var autoClose = false
+    @Published var autoClose: Bool {
+        didSet {
+            UserDefaults.standard.set(autoClose, forKey: Self.autoCloseDefaultsKey)
+        }
+    }
     private var task: Task<Void, Never>?
 
     init(
@@ -747,6 +753,7 @@ final class TaskProgressModel: ObservableObject {
         self.title = title
         self.repoPath = repoPath
         self.operation = operation
+        self.autoClose = UserDefaults.standard.bool(forKey: Self.autoCloseDefaultsKey)
     }
 
     func start() {
