@@ -931,7 +931,7 @@ struct LogCommitsTableView: NSViewRepresentable {
         let table = NSTableView()
         table.style = .plain
         table.headerView = nil
-        table.usesAlternatingRowBackgroundColors = false
+        table.usesAlternatingRowBackgroundColors = true
         table.allowsMultipleSelection = allowsMultipleSelection
         table.allowsEmptySelection = false
         table.allowsColumnReordering = false

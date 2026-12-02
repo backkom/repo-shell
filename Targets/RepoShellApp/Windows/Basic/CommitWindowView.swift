@@ -619,9 +619,23 @@ struct CommitWindowView: View {
         }
 
         isSubmitting = true
-        let chosenAbsPaths = filteredItems
-            .filter { selectedPaths.contains($0.relativePath) }
-            .map { $0.absolutePath }
+        let existingRelativePaths = Set(items.map(\.relativePath))
+        var chosenAbsPaths: [String] = []
+        var seenAbsPaths = Set<String>()
+        for item in filteredItems where selectedPaths.contains(item.relativePath) {
+            if seenAbsPaths.insert(item.absolutePath).inserted {
+                chosenAbsPaths.append(item.absolutePath)
+            }
+            if item.status == .renamed,
+               let origRel = item.originalPath,
+               !origRel.isEmpty,
+               !existingRelativePaths.contains(origRel) {
+                let origAbs = PathUtils.normalize("\(repoPath)/\(origRel)")
+                if seenAbsPaths.insert(origAbs).inserted {
+                    chosenAbsPaths.append(origAbs)
+                }
+            }
+        }
         let isAmend = amend
         let isAllowEmpty = allowEmpty
         let msg = trimmed
