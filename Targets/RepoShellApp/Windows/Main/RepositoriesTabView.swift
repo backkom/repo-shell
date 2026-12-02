@@ -79,7 +79,7 @@ struct RepositoriesTabView: View {
                                     }
                                 },
                                 onDoubleClick: {
-                                    openAction(.showLog, repo: repo)
+                                    openAction(repo.vcsType == .svn ? .svnCommit : .gitCommit, repo: repo)
                                 }
                             )
                             .tag(repo.id)
