@@ -17,12 +17,20 @@ final class FinderSync: FIFinderSync {
     private var statusObserver: NSObjectProtocol?
     private var diffLaterObserver: NSObjectProtocol?
     private var updateObserver: NSObjectProtocol?
+    private var volumeObservers: [NSObjectProtocol] = []
 
     override init() {
         super.init()
 
         BadgeAssets.registerBadges(on: FIFinderSyncController.default())
         reloadAllState()
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        volumeObservers = [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification].map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.updateObservedDirectories()
+            }
+        }
 
         let dnc = DistributedNotificationCenter.default()
         configObserver = dnc.addObserver(
@@ -76,6 +84,9 @@ final class FinderSync: FIFinderSync {
         if let o = statusObserver { dnc.removeObserver(o) }
         if let o = diffLaterObserver { dnc.removeObserver(o) }
         if let o = updateObserver { dnc.removeObserver(o) }
+        for observer in volumeObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     // MARK: - FIFinderSync Overrides
@@ -257,9 +268,20 @@ final class FinderSync: FIFinderSync {
             self.updateState = loadedUpdate
         }
 
-        // Observe "/" without overlapping child entries so Finder invokes menu(for:) everywhere
-        // while requestBadgeIdentifier does O(N) in-memory prefix matching for monitored repos only.
-        FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/")]
+        updateObservedDirectories()
+    }
+
+    private func updateObservedDirectories() {
+        // Register each volume separately so Finder can request menus across mount points.
+        let mountedVolumes = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: nil,
+            options: [.skipHiddenVolumes]
+        ) ?? []
+        let directories = Set(mountedVolumes + [URL(fileURLWithPath: "/", isDirectory: true)])
+        let controller = FIFinderSyncController.default()
+        if controller.directoryURLs != directories {
+            controller.directoryURLs = directories
+        }
     }
 
     private func reloadSnapshot(for repoPath: String) {
