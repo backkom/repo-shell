@@ -29,6 +29,7 @@ enum CommitFileContextAction {
     case diffPrevious(CommitFileRow)
     case showLog(CommitFileRow)
     case blame(CommitFileRow)
+    case update([CommitFileRow])
     case add([CommitFileRow])
     case revert([CommitFileRow])
     case delete([CommitFileRow])
@@ -38,6 +39,159 @@ enum CommitFileContextAction {
     case openFile(CommitFileRow)
     case revealInFinder([CommitFileRow])
     case copyPaths([CommitFileRow])
+}
+
+struct DeletableFileTarget {
+    let relativePath: String
+    let absolutePath: String
+    let status: VcsFileStatus
+
+    var isLocalOnly: Bool {
+        status == .untracked || status == .ignored
+    }
+}
+
+@MainActor
+enum CommitFileDeletionHelper {
+    static func confirmAndDelete(
+        rows: [CommitFileRow],
+        repoPath: String,
+        vcsType: VcsType,
+        onCompleted: @escaping @MainActor () async -> Void
+    ) {
+        let targets = rows.map {
+            DeletableFileTarget(relativePath: $0.relativePath, absolutePath: $0.absolutePath, status: $0.status)
+        }
+        confirmAndDelete(targets: targets, repoPath: repoPath, vcsType: vcsType, onCompleted: onCompleted)
+    }
+
+    static func confirmAndDelete(
+        targets: [DeletableFileTarget],
+        repoPath: String,
+        vcsType: VcsType,
+        onCompleted: @escaping @MainActor () async -> Void
+    ) {
+        guard !targets.isEmpty else { return }
+
+        let localOnly = targets.filter(\.isLocalOnly)
+        let tracked = targets.filter { !$0.isLocalOnly }
+        let useTrash = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences.enableTrashOnDelete
+
+        let title: String
+        let message: String
+        let confirmTitle: String
+
+        if tracked.isEmpty {
+            if useTrash {
+                title = L("Move to Trash", "移到废纸篓")
+                confirmTitle = L("Move to Trash", "移到废纸篓")
+                message = localOnly.count == 1
+                    ? String(format: L("Move \"%@\" to the Trash?", "确定将「%@」移到废纸篓吗？"), localOnly[0].relativePath)
+                    : String(format: L("Move %d selected items to the Trash?", "确定将所选 %d 项移到废纸篓吗？"), localOnly.count)
+            } else {
+                title = L("Delete Files", "删除文件")
+                confirmTitle = L("Delete", "删除")
+                message = localOnly.count == 1
+                    ? String(format: L("Permanently delete \"%@\" from disk?", "确定从磁盘永久删除「%@」吗？"), localOnly[0].relativePath)
+                    : String(format: L("Permanently delete %d selected items from disk?", "确定从磁盘永久删除所选 %d 项吗？"), localOnly.count)
+            }
+        } else if localOnly.isEmpty {
+            confirmTitle = L("Delete", "删除")
+            if vcsType == .svn {
+                title = L("SVN Delete", "SVN 删除")
+                message = tracked.count == 1
+                    ? tracked[0].relativePath
+                    : String(format: L("Delete %d selected items?", "确定从 SVN 与本地删除所选 %d 项吗？"), tracked.count)
+            } else {
+                title = L("Delete Files", "删除文件")
+                message = tracked.count == 1
+                    ? tracked[0].relativePath
+                    : String(format: L("Remove %d selected files from Git and disk?", "确定从 Git 和工作区删除所选 %d 个文件吗？"), tracked.count)
+            }
+        } else {
+            title = L("Delete Files", "删除文件")
+            confirmTitle = L("Delete", "删除")
+            if vcsType == .svn {
+                message = String(
+                    format: L("Delete %d selected items (%d versioned from SVN, %d unversioned locally)?", "确定删除所选 %d 项（%d 个从 SVN 删除，%d 个本地删除）吗？"),
+                    targets.count, tracked.count, localOnly.count
+                )
+            } else {
+                message = String(
+                    format: L("Delete %d selected items (%d tracked from Git, %d untracked locally)?", "确定删除所选 %d 项（%d 个从 Git 删除，%d 个本地删除）吗？"),
+                    targets.count, tracked.count, localOnly.count
+                )
+            }
+        }
+
+        guard AlertHelper.confirm(title: title, message: message, confirmTitle: confirmTitle) else {
+            return
+        }
+
+        let trackedPaths = tracked.map(\.absolutePath)
+        let localOnlyPaths = localOnly.map(\.absolutePath)
+
+        Task {
+            do {
+                if !trackedPaths.isEmpty {
+                    switch vcsType {
+                    case .svn:
+                        _ = try await AppContainer.shared.svnProvider.remove(
+                            repoPath: repoPath,
+                            paths: trackedPaths,
+                            keepLocal: false,
+                            force: true
+                        )
+                    case .git:
+                        _ = try await AppContainer.shared.gitProvider.remove(
+                            repoPath: repoPath,
+                            paths: trackedPaths,
+                            keepLocal: false
+                        )
+                    }
+                }
+                if !localOnlyPaths.isEmpty {
+                    try deleteLocalItems(paths: localOnlyPaths, insideRepo: repoPath, useTrash: useTrash)
+                }
+            } catch {
+                AlertHelper.showError(error)
+            }
+            await onCompleted()
+        }
+    }
+
+    static func deleteLocalItems(paths: [String], insideRepo repoPath: String, useTrash: Bool) throws {
+        let fm = FileManager.default
+        let normRepo = PathUtils.normalize(repoPath)
+
+        for rawPath in paths {
+            let normPath = PathUtils.normalize(rawPath)
+            guard let rel = PathUtils.relativePath(of: normPath, inside: normRepo),
+                  !rel.isEmpty else {
+                continue
+            }
+            guard itemExistsOnDisk(atPath: normPath) else {
+                continue
+            }
+            let url = URL(fileURLWithPath: normPath)
+            if useTrash {
+                do {
+                    try fm.trashItem(at: url, resultingItemURL: nil)
+                } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFeatureUnsupportedError {
+                    try fm.removeItem(at: url)
+                }
+            } else {
+                try fm.removeItem(at: url)
+            }
+        }
+    }
+
+    private static func itemExistsOnDisk(atPath path: String) -> Bool {
+        if FileManager.default.fileExists(atPath: path) {
+            return true
+        }
+        return (try? FileManager.default.attributesOfItem(atPath: path)) != nil
+    }
 }
 
 private final class CommitCheckCellView: NSTableCellView {
@@ -660,10 +814,13 @@ struct CommitFilesTableView: NSViewRepresentable {
             if targets.contains(where: { $0.status == .untracked }) {
                 addItem(L("Add", "添加"), action: #selector(ctxAdd), to: menu)
             }
-            if targets.contains(where: { $0.status != .untracked }) {
-                addItem(L("Revert…", "复原…"), action: #selector(ctxRevert), to: menu)
-                addItem(L("Delete…", "删除…"), action: #selector(ctxDelete), to: menu)
+            if parent.vcsType == .svn && targets.contains(where: { $0.status != .untracked && $0.status != .ignored }) {
+                addItem(L("Update", "更新"), action: #selector(ctxUpdate), to: menu)
             }
+            if targets.contains(where: { $0.status != .untracked && $0.status != .ignored }) {
+                addItem(L("Revert…", "复原…"), action: #selector(ctxRevert), to: menu)
+            }
+            addItem(L("Delete…", "删除…"), action: #selector(ctxDelete), to: menu)
             addItem(L("Add to Ignore List…", "添加到忽略清单…"), action: #selector(ctxIgnore), to: menu)
             addItem(L("Hide Selected File(s)", "隐藏所选文件"), action: #selector(ctxHide), to: menu)
 
@@ -688,7 +845,7 @@ struct CommitFilesTableView: NSViewRepresentable {
             }
 
             menu.addItem(.separator())
-            if targets.count == 1 {
+            if targets.count == 1, targets.first?.status != .untracked {
                 addItem(L("Open", "打开"), action: #selector(ctxOpenFile), to: menu)
             }
             addItem(L("Reveal in Finder", "在访达中显示"), action: #selector(ctxReveal), to: menu)
@@ -720,6 +877,7 @@ struct CommitFilesTableView: NSViewRepresentable {
         @objc private func ctxBlame() {
             if let first = menuTargetRows.first { parent.onContextAction(.blame(first)) }
         }
+        @objc private func ctxUpdate() { parent.onContextAction(.update(menuTargetRows)) }
         @objc private func ctxAdd() { parent.onContextAction(.add(menuTargetRows)) }
         @objc private func ctxRevert() { parent.onContextAction(.revert(menuTargetRows)) }
         @objc private func ctxDelete() { parent.onContextAction(.delete(menuTargetRows)) }

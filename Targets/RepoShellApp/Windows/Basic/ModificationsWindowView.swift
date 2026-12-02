@@ -222,26 +222,55 @@ struct ModificationsWindowView: View {
             AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
         case .blame(let row):
             AppContainer.shared.windowCoordinator.dispatch(action: .blame, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
+        case .update:
+            break
         case .add(let rows):
+            let addRows = rows.filter { $0.status == .untracked }
+            let targets = addRows.map(\.absolutePath)
+            guard !targets.isEmpty else { return }
             Task {
-                _ = try? await AppContainer.shared.gitProvider.add(repoPath: repoPath, paths: rows.map(\.absolutePath))
+                do {
+                    _ = try await AppContainer.shared.gitProvider.add(repoPath: repoPath, paths: targets)
+                } catch {
+                    AlertHelper.showError(error)
+                    return
+                }
+                let targetRelSet = Set(addRows.map(\.relativePath))
+                var nextItems = items
+                for idx in nextItems.indices {
+                    let rel = nextItems[idx].relativePath
+                    if targetRelSet.contains(rel) && nextItems[idx].status == .untracked {
+                        nextItems[idx].status = .added
+                        nextItems[idx].isStaged = true
+                        nextItems[idx].indexStatusCode = "A"
+                        nextItems[idx].workTreeStatusCode = " "
+                    }
+                }
+                items = nextItems
+                AppContainer.shared.triggerRefresh(repoPath: repoPath)
                 await reload()
             }
         case .revert(let rows):
-            let msg = rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected files?", "确定复原所选 %d 个文件？"), rows.count)
+            let targets = rows
+                .filter { $0.status != .untracked && $0.status != .ignored }
+                .map(\.absolutePath)
+            guard !targets.isEmpty else { return }
+            let msg = rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected files?", "确定复原所选 %d 个文件？"), targets.count)
             if AlertHelper.confirm(title: L("Revert", "复原"), message: msg) {
                 Task {
-                    _ = try? await AppContainer.shared.gitProvider.revert(repoPath: repoPath, paths: rows.map(\.absolutePath))
+                    _ = try? await AppContainer.shared.gitProvider.revert(repoPath: repoPath, paths: targets)
+                    AppContainer.shared.triggerRefresh(repoPath: repoPath)
                     await reload()
                 }
             }
         case .delete(let rows):
-            let msg = rows.count == 1 ? rows[0].relativePath : String(format: L("Delete %d selected files?", "确定删除所选 %d 个文件？"), rows.count)
-            if AlertHelper.confirm(title: L("Delete", "删除"), message: msg) {
-                Task {
-                    _ = try? await AppContainer.shared.gitProvider.remove(repoPath: repoPath, paths: rows.map(\.absolutePath), keepLocal: false)
-                    await reload()
-                }
+            CommitFileDeletionHelper.confirmAndDelete(
+                rows: rows,
+                repoPath: repoPath,
+                vcsType: .git
+            ) {
+                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                await reload()
             }
         case .addToIgnore(let rows):
             AppContainer.shared.windowCoordinator.dispatch(action: .addToIgnore, repoPath: repoPath, targetDir: repoPath, selectedPaths: rows.map(\.absolutePath))
@@ -272,6 +301,7 @@ struct ModificationsWindowView: View {
             aheadCount = res.aheadCount
             behindCount = res.behindCount
             items = res.items
+            selection = selection.intersection(Set(res.items.map(\.relativePath)))
         } catch {
             AlertHelper.showError(error)
         }

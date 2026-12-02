@@ -379,28 +379,30 @@ struct SvnCommitWindowView: View {
             AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
         case .blame(let row):
             AppContainer.shared.windowCoordinator.dispatch(action: .blame, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
+        case .update(let rows):
+            let targets = rows
+                .filter { $0.status != .untracked && $0.status != .ignored }
+                .map(\.absolutePath)
+            guard !targets.isEmpty else { return }
+            performUpdate(paths: targets)
         case .add(let rows):
-            let targets = rows.map(\.absolutePath)
-            Task {
-                _ = try? await AppContainer.shared.svnProvider.add(repoPath: repoPath, paths: targets)
-                refresh()
-            }
+            performAdd(rows: rows)
         case .revert(let rows):
-            let targets = rows.map(\.absolutePath)
+            let targets = rows
+                .filter { $0.status != .untracked && $0.status != .ignored }
+                .map(\.absolutePath)
             guard !targets.isEmpty, AlertHelper.confirm(
                 title: L("SVN Revert", "SVN 复原"),
-                message: rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected items?", "确定要复原所选 %d 项吗？"), rows.count)
+                message: rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected items?", "确定要复原所选 %d 项吗？"), targets.count)
             ) else { return }
             performRevert(paths: targets)
         case .delete(let rows):
-            let targets = rows.map(\.absolutePath)
-            guard !targets.isEmpty, AlertHelper.confirm(
-                title: L("SVN Delete", "SVN 删除"),
-                message: rows.count == 1 ? rows[0].relativePath : String(format: L("Delete %d selected items?", "确定从 SVN 与本地删除所选 %d 项吗？"), rows.count)
-            ) else { return }
-            Task {
-                _ = try? await AppContainer.shared.svnProvider.remove(repoPath: repoPath, paths: targets, keepLocal: false)
-                refresh()
+            CommitFileDeletionHelper.confirmAndDelete(
+                rows: rows,
+                repoPath: repoPath,
+                vcsType: .svn
+            ) {
+                refresh(notifyStatusEngine: true)
             }
         case .addToIgnore(let rows):
             AppContainer.shared.windowCoordinator.dispatch(action: .addToIgnore, repoPath: repoPath, targetDir: repoPath, selectedPaths: rows.map(\.absolutePath))
@@ -505,6 +507,100 @@ struct SvnCommitWindowView: View {
                 if !Task.isCancelled {
                     AlertHelper.showError(error)
                 }
+            }
+        }
+    }
+
+    private func performAdd(rows: [CommitFileRow]) {
+        let addRows = rows.filter { $0.status == .untracked }
+        let targets = addRows.map(\.absolutePath)
+        guard !targets.isEmpty else { return }
+
+        Task {
+            do {
+                _ = try await AppContainer.shared.svnProvider.add(repoPath: repoPath, paths: targets)
+            } catch {
+                AlertHelper.showError(error)
+                return
+            }
+
+            // Cancel any in-flight pre-add full scan so stale results cannot overwrite the new Added status.
+            refreshTask?.cancel()
+            refreshTask = nil
+
+            let targetRelSet = Set(addRows.map(\.relativePath))
+            let targetAbsList = targets.map { PathUtils.normalize($0) }
+            var nextItems = self.items
+            for idx in nextItems.indices {
+                let rel = nextItems[idx].item.relativePath
+                let abs = PathUtils.normalize(nextItems[idx].item.absolutePath)
+                let matches = targetRelSet.contains(rel)
+                    || (nextItems[idx].item.status == .untracked && targetAbsList.contains { PathUtils.isPath($0, insideOrEqualTo: abs) })
+                if matches && nextItems[idx].item.status == .untracked {
+                    nextItems[idx].item.status = .added
+                    nextItems[idx].item.indexStatusCode = "A"
+                    nextItems[idx].item.workTreeStatusCode = " "
+                    nextItems[idx].itemStatus = "added"
+                    self.selectedPaths.insert(rel)
+                }
+            }
+            self.items = nextItems
+
+            if let targeted = try? await AppContainer.shared.svnProvider.detailedStatus(
+                repoPath: repoPath,
+                paths: targets,
+                checkRemote: false,
+                includeIgnored: false,
+                includeUntracked: true
+            ) {
+                let committableTargets = targeted.items.filter {
+                    let st = $0.item.status
+                    return st != .normal && st != .ignored && st != .external
+                }
+                if !committableTargets.isEmpty {
+                    var merged = self.items
+                    var indexByRel = Dictionary(uniqueKeysWithValues: merged.enumerated().map { ($0.element.item.relativePath, $0.offset) })
+                    for entry in committableTargets {
+                        let rel = entry.item.relativePath
+                        if let existingIdx = indexByRel[rel] {
+                            merged[existingIdx] = entry
+                        } else {
+                            indexByRel[rel] = merged.count
+                            merged.append(entry)
+                        }
+                        if entry.item.status != .untracked {
+                            self.selectedPaths.insert(rel)
+                        }
+                    }
+                    self.items = merged
+                }
+            }
+
+            refresh(notifyStatusEngine: true)
+        }
+    }
+
+    private func performUpdate(paths: [String]) {
+        guard !paths.isEmpty else { return }
+        AppContainer.shared.windowCoordinator.runTaskWithProgress(
+            title: L("SVN Update", "SVN 更新") + " — \(URL(fileURLWithPath: repoPath).lastPathComponent)",
+            repoPath: repoPath
+        ) { onLine in
+            do {
+                let res = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+                    try await AppContainer.shared.svnProvider.update(
+                        repoPath: repoPath,
+                        options: SvnUpdateOptions(paths: paths),
+                        environment: env,
+                        auth: auth,
+                        onOutputLine: { line, _ in onLine(line) }
+                    )
+                }
+                await MainActor.run { refresh(notifyStatusEngine: true) }
+                return res
+            } catch {
+                await MainActor.run { refresh(notifyStatusEngine: true) }
+                throw error
             }
         }
     }
@@ -706,16 +802,9 @@ struct SvnModificationsWindowView: View {
                     .tag(entry.id)
                     .contentShape(Rectangle())
                     .onListRowDoubleClick {
-                        AppContainer.shared.windowCoordinator.openDiffWithRevision(
-                            repoPath: repoPath,
-                            filePath: entry.item.absolutePath,
-                            revision: "BASE",
-                            rightTitle: L("Working Copy", "工作副本")
-                        )
-                    }
-                    .contextMenu {
-                        let selPaths = resolvedActionPaths(fallback: entry.item.absolutePath)
-                        Button(L("Diff", "对比")) {
+                        if entry.item.status == .untracked {
+                            NSWorkspace.shared.open(URL(fileURLWithPath: entry.item.absolutePath))
+                        } else {
                             AppContainer.shared.windowCoordinator.openDiffWithRevision(
                                 repoPath: repoPath,
                                 filePath: entry.item.absolutePath,
@@ -723,14 +812,45 @@ struct SvnModificationsWindowView: View {
                                 rightTitle: L("Working Copy", "工作副本")
                             )
                         }
+                    }
+                    .contextMenu {
+                        let targetItems = resolvedActionItems(fallback: entry)
+                        let selPaths = targetItems.map(\.item.absolutePath)
+                        let versionedPaths = targetItems
+                            .filter { $0.item.status != .untracked && $0.item.status != .ignored }
+                            .map(\.item.absolutePath)
+                        if entry.item.status == .untracked {
+                            Button(L("Open", "打开")) {
+                                NSWorkspace.shared.open(URL(fileURLWithPath: entry.item.absolutePath))
+                            }
+                        } else {
+                            Button(L("Diff", "对比")) {
+                                AppContainer.shared.windowCoordinator.openDiffWithRevision(
+                                    repoPath: repoPath,
+                                    filePath: entry.item.absolutePath,
+                                    revision: "BASE",
+                                    rightTitle: L("Working Copy", "工作副本")
+                                )
+                            }
+                        }
+                        if targetItems.contains(where: { $0.item.status == .untracked }) {
+                            Button(L("Add", "添加")) {
+                                performAddItems(targetItems)
+                            }
+                        }
                         Button(L("SVN Commit…", "SVN 提交…")) {
                             AppContainer.shared.windowCoordinator.dispatch(action: .svnCommit, repoPath: repoPath, targetDir: repoPath, selectedPaths: selPaths)
                         }
-                        Button(L("SVN Update…", "SVN 更新…")) {
-                            AppContainer.shared.windowCoordinator.dispatch(action: .svnUpdate, repoPath: repoPath, targetDir: repoPath, selectedPaths: selPaths)
+                        if !versionedPaths.isEmpty {
+                            Button(L("SVN Update…", "SVN 更新…")) {
+                                AppContainer.shared.windowCoordinator.dispatch(action: .svnUpdate, repoPath: repoPath, targetDir: repoPath, selectedPaths: versionedPaths)
+                            }
+                            Button(L("Revert…", "复原…")) {
+                                AppContainer.shared.windowCoordinator.dispatch(action: .revert, repoPath: repoPath, targetDir: repoPath, selectedPaths: versionedPaths)
+                            }
                         }
-                        Button(L("Revert…", "复原…")) {
-                            AppContainer.shared.windowCoordinator.dispatch(action: .revert, repoPath: repoPath, targetDir: repoPath, selectedPaths: selPaths)
+                        Button(L("Delete…", "删除…")) {
+                            performDelete(targetItems)
                         }
                         Divider()
                         Button(L("Get Lock…", "获取锁…")) {
@@ -811,9 +931,84 @@ struct SvnModificationsWindowView: View {
         )
     }
 
-    private func resolvedActionPaths(fallback: String) -> [String] {
-        let chosen = filteredItems.filter { selectedIDs.contains($0.id) }.map(\.item.absolutePath)
+    private func resolvedActionItems(fallback: SvnDetailedStatusItem) -> [SvnDetailedStatusItem] {
+        guard selectedIDs.contains(fallback.id) else { return [fallback] }
+        let chosen = filteredItems.filter { selectedIDs.contains($0.id) }
         return chosen.isEmpty ? [fallback] : chosen
+    }
+
+    private func performAddItems(_ entries: [SvnDetailedStatusItem]) {
+        let addEntries = entries.filter { $0.item.status == .untracked }
+        let addPaths = addEntries.map(\.item.absolutePath)
+        guard !addPaths.isEmpty else { return }
+
+        Task {
+            do {
+                _ = try await AppContainer.shared.svnProvider.add(repoPath: repoPath, paths: addPaths)
+            } catch {
+                AlertHelper.showError(error)
+                return
+            }
+
+            let targetRelSet = Set(addEntries.map(\.item.relativePath))
+            let targetAbsList = addPaths.map { PathUtils.normalize($0) }
+            var nextItems = self.items
+            for idx in nextItems.indices {
+                let rel = nextItems[idx].item.relativePath
+                let abs = PathUtils.normalize(nextItems[idx].item.absolutePath)
+                let matches = targetRelSet.contains(rel)
+                    || (nextItems[idx].item.status == .untracked && targetAbsList.contains { PathUtils.isPath($0, insideOrEqualTo: abs) })
+                if matches && nextItems[idx].item.status == .untracked {
+                    nextItems[idx].item.status = .added
+                    nextItems[idx].item.indexStatusCode = "A"
+                    nextItems[idx].item.workTreeStatusCode = " "
+                    nextItems[idx].itemStatus = "added"
+                }
+            }
+            self.items = nextItems
+
+            if let targeted = try? await AppContainer.shared.svnProvider.detailedStatus(
+                repoPath: repoPath,
+                paths: addPaths,
+                checkRemote: false,
+                includeIgnored: showIgnored,
+                includeUntracked: true
+            ) {
+                var merged = self.items
+                var indexByRel = Dictionary(uniqueKeysWithValues: merged.enumerated().map { ($0.element.item.relativePath, $0.offset) })
+                for entry in targeted.items {
+                    let rel = entry.item.relativePath
+                    if let existingIdx = indexByRel[rel] {
+                        merged[existingIdx] = entry
+                    } else {
+                        indexByRel[rel] = merged.count
+                        merged.append(entry)
+                    }
+                }
+                self.items = merged
+            }
+
+            AppContainer.shared.triggerRefresh(repoPath: repoPath)
+            load(remote: checkRemote)
+        }
+    }
+
+    private func performDelete(_ entries: [SvnDetailedStatusItem]) {
+        let targets = entries.map {
+            DeletableFileTarget(
+                relativePath: $0.item.relativePath,
+                absolutePath: $0.item.absolutePath,
+                status: $0.item.status
+            )
+        }
+        CommitFileDeletionHelper.confirmAndDelete(
+            targets: targets,
+            repoPath: repoPath,
+            vcsType: .svn
+        ) {
+            AppContainer.shared.triggerRefresh(repoPath: repoPath)
+            load(remote: checkRemote)
+        }
     }
 
     private func load(remote: Bool) {
@@ -842,6 +1037,7 @@ struct SvnModificationsWindowView: View {
                     )
                 }
                 self.items = res.items
+                self.selectedIDs = self.selectedIDs.intersection(Set(res.items.map(\.id)))
                 self.againstRev = res.againstRevision
             } catch {
                 AlertHelper.showError(error)

@@ -457,17 +457,41 @@ struct CommitWindowView: View {
             AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
         case .blame(let row):
             AppContainer.shared.windowCoordinator.dispatch(action: .blame, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
+        case .update:
+            break
         case .add(let rows):
-            let targets = rows.map(\.absolutePath)
+            let addRows = rows.filter { $0.status == .untracked }
+            let targets = addRows.map(\.absolutePath)
+            guard !targets.isEmpty else { return }
             Task {
-                _ = try? await AppContainer.shared.gitProvider.add(repoPath: repoPath, paths: targets)
-                await reload()
+                do {
+                    _ = try await AppContainer.shared.gitProvider.add(repoPath: repoPath, paths: targets)
+                } catch {
+                    AlertHelper.showError(error)
+                    return
+                }
+                let targetRelSet = Set(addRows.map(\.relativePath))
+                var nextItems = items
+                for idx in nextItems.indices {
+                    let rel = nextItems[idx].relativePath
+                    if targetRelSet.contains(rel) && nextItems[idx].status == .untracked {
+                        nextItems[idx].status = .added
+                        nextItems[idx].isStaged = true
+                        nextItems[idx].indexStatusCode = "A"
+                        nextItems[idx].workTreeStatusCode = " "
+                        selectedPaths.insert(rel)
+                    }
+                }
+                items = nextItems
+                await reload(notifyStatusEngine: true)
             }
         case .revert(let rows):
-            let targets = rows.map(\.absolutePath)
+            let targets = rows
+                .filter { $0.status != .untracked && $0.status != .ignored }
+                .map(\.absolutePath)
             guard !targets.isEmpty, AlertHelper.confirm(
                 title: L("Revert File", "复原文件"),
-                message: rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected items?", "确定要复原所选 %d 项吗？"), rows.count)
+                message: rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected items?", "确定要复原所选 %d 项吗？"), targets.count)
             ) else { return }
             Task {
                 do {
@@ -478,17 +502,11 @@ struct CommitWindowView: View {
                 await reload(notifyStatusEngine: true)
             }
         case .delete(let rows):
-            let targets = rows.map(\.absolutePath)
-            guard !targets.isEmpty, AlertHelper.confirm(
-                title: L("Delete Files", "删除文件"),
-                message: rows.count == 1 ? rows[0].relativePath : String(format: L("Remove %d selected files from Git and disk?", "确定从 Git 和工作区删除所选 %d 个文件吗？"), rows.count)
-            ) else { return }
-            Task {
-                do {
-                    _ = try await AppContainer.shared.gitProvider.remove(repoPath: repoPath, paths: targets, keepLocal: false)
-                } catch {
-                    AlertHelper.showError(error)
-                }
+            CommitFileDeletionHelper.confirmAndDelete(
+                rows: rows,
+                repoPath: repoPath,
+                vcsType: .git
+            ) {
                 await reload(notifyStatusEngine: true)
             }
         case .addToIgnore(let rows):
