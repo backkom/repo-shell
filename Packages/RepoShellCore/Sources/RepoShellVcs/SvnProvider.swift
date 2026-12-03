@@ -56,6 +56,13 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         )
     }
 
+    private static func normalizedWorkingDirectoryURL(_ workingDirectory: String?) -> URL? {
+        guard let workingDirectory else { return nil }
+        let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !SvnURLHelper.isRemoteURL(trimmed) else { return nil }
+        return URL(fileURLWithPath: PathUtils.normalize(trimmed))
+    }
+
     @discardableResult
     public func runSvn(
         arguments: [String],
@@ -68,13 +75,67 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> VcsCommandResult {
         let resolved = try resolvedExecutable()
+        return try await runToolCommand(
+            executableURL: resolved.executableURL,
+            toolName: "svn",
+            extraEnvironment: resolved.extraEnvironment,
+            arguments: arguments,
+            workingDirectory: workingDirectory,
+            environment: environment,
+            auth: auth,
+            standardInputData: standardInputData,
+            nonInteractive: nonInteractive,
+            isNetworkOperation: isNetworkOperation,
+            onOutputLine: onOutputLine
+        )
+    }
+
+    @discardableResult
+    public func runSvnmucc(
+        arguments: [String],
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides(),
+        onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
+    ) async throws -> VcsCommandResult {
+        let resolved = try resolvedExecutable()
+        guard let svnmuccURL = resolved.svnmuccURL else {
+            throw VcsError.executableNotFound("svnmucc binary not found near \(resolved.executableURL.path)")
+        }
+        return try await runToolCommand(
+            executableURL: svnmuccURL,
+            toolName: "svnmucc",
+            extraEnvironment: resolved.extraEnvironment,
+            arguments: arguments,
+            workingDirectory: nil,
+            environment: environment,
+            auth: auth,
+            standardInputData: nil,
+            nonInteractive: true,
+            isNetworkOperation: true,
+            onOutputLine: onOutputLine
+        )
+    }
+
+    private func runToolCommand(
+        executableURL: URL,
+        toolName: String,
+        extraEnvironment: [String: String],
+        arguments: [String],
+        workingDirectory: String?,
+        environment: [String: String]?,
+        auth: SvnAuthOverrides,
+        standardInputData: Data?,
+        nonInteractive: Bool,
+        isNetworkOperation: Bool,
+        onOutputLine: (@Sendable (String, Bool) -> Void)?
+    ) async throws -> VcsCommandResult {
         var args = arguments
         if nonInteractive && !args.contains("--non-interactive") {
             args.append("--non-interactive")
         }
         args.append(contentsOf: auth.cliArguments)
 
-        var mergedEnv = resolved.extraEnvironment
+        var mergedEnv = extraEnvironment
         mergedEnv["LC_ALL"] = "en_US.UTF-8"
         if let environment {
             for (k, v) in environment {
@@ -82,8 +143,8 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
             }
         }
 
-        let workURL = workingDirectory.map { URL(fileURLWithPath: PathUtils.normalize($0)) }
-        let rawDisplay = (["svn"] + args).joined(separator: " ")
+        let workURL = Self.normalizedWorkingDirectoryURL(workingDirectory)
+        let rawDisplay = ([toolName] + args).joined(separator: " ")
         let safeDisplay = SvnAuthOverrides.redactPassword(in: rawDisplay)
 
         let backoffsNs: [UInt64] = isNetworkOperation ? [400_000_000, 1_000_000_000] : []
@@ -106,7 +167,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         while true {
             try Task.checkCancellation()
             let output: ProcessOutput = try await ProcessRunner.run(
-                executableURL: resolved.executableURL,
+                executableURL: executableURL,
                 arguments: args,
                 workingDirectory: workURL,
                 environment: mergedEnv,
@@ -177,8 +238,8 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         process.executableURL = resolved.executableURL
         process.arguments = args
         process.environment = mergedEnv
-        if let workingDirectory {
-            process.currentDirectoryURL = URL(fileURLWithPath: PathUtils.normalize(workingDirectory))
+        if let workURL = Self.normalizedWorkingDirectoryURL(workingDirectory) {
+            process.currentDirectoryURL = workURL
         }
         process.standardOutput = outHandle
         process.standardError = errPipe
@@ -496,7 +557,8 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         environment: [String: String]? = nil,
         auth: SvnAuthOverrides = SvnAuthOverrides()
     ) async throws {
-        let target = normalizePathOrURL(path, repoPath: repoPath)
+        let isRemote = SvnURLHelper.isRemoteURL(path)
+        let target = isRemote ? escapePegPath(path) : normalizePathOrURL(path, repoPath: repoPath)
         let rev = cleanRevision(revision)
         var args = ["cat"]
         if !rev.isEmpty && rev.uppercased() != "WORKING" {
@@ -506,7 +568,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
 
         try await runSvnRawOutput(
             arguments: args,
-            workingDirectory: path.contains("://") ? nil : repoPath,
+            workingDirectory: (isRemote || repoPath.isEmpty) ? nil : repoPath,
             environment: environment,
             auth: auth,
             outputFileURL: URL(fileURLWithPath: PathUtils.normalize(destinationPath))
@@ -514,15 +576,43 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
     }
 
     public func diffRevisions(repoPath: String, rev1: String, rev2: String) async throws -> [VcsChangedPath] {
+        try await diffRevisions(target: ".", repoPath: repoPath, rev1: rev1, rev2: rev2)
+    }
+
+    public func diffRevisions(
+        target: String,
+        repoPath: String?,
+        rev1: String,
+        rev2: String,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides()
+    ) async throws -> [VcsChangedPath] {
         let r1 = cleanRevision(rev1)
         let r2 = cleanRevision(rev2)
-        let baseURL = (try? await info(target: repoPath, workingDirectory: repoPath))?.url
+        let isRemote = SvnURLHelper.isRemoteURL(target)
+        let baseURL: String?
+        if isRemote {
+            baseURL = target
+        } else if let repoPath, !repoPath.isEmpty {
+            baseURL = (try? await info(target: target, workingDirectory: repoPath, environment: environment, auth: auth))?.url
+        } else {
+            baseURL = nil
+        }
         let range = (r1.isEmpty || r1 == r2) ? "-c" : "-r"
         let argVal = (r1.isEmpty || r1 == r2) ? r2 : "\(r1):\(r2)"
 
+        var args = ["diff", "--summarize", "--xml", range, argVal]
+        if isRemote {
+            args.append(escapePegPath(target))
+        } else if let repoPath, !repoPath.isEmpty {
+            args.append(normalizePathOrURL(target, repoPath: repoPath))
+        }
+
         let res = try await runSvn(
-            arguments: ["diff", "--summarize", "--xml", range, argVal],
-            workingDirectory: repoPath,
+            arguments: args,
+            workingDirectory: isRemote ? nil : repoPath,
+            environment: environment,
+            auth: auth,
             isNetworkOperation: true
         )
         return try SvnXmlParsers.parseDiffSummarizeXml(Data(res.stdout.utf8), baseURL: baseURL)
@@ -537,20 +627,21 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         environment: [String: String]? = nil,
         auth: SvnAuthOverrides = SvnAuthOverrides()
     ) async throws -> SvnInfoResult {
-        let isRemote = target.contains("://")
+        let isRemote = SvnURLHelper.isRemoteURL(target)
+        let validWorkDir = Self.normalizedWorkingDirectoryURL(workingDirectory)?.path
         var args = ["info", "--xml"]
         if let revision, !revision.isEmpty {
             args.append(contentsOf: ["-r", cleanRevision(revision)])
         }
-        if let workingDirectory, !isRemote {
-            args.append(normalizePathOrURL(target, repoPath: workingDirectory))
+        if let validWorkDir, !isRemote {
+            args.append(normalizePathOrURL(target, repoPath: validWorkDir))
         } else {
             args.append(escapePegPath(target))
         }
 
         let res = try await runSvn(
             arguments: args,
-            workingDirectory: workingDirectory,
+            workingDirectory: isRemote ? nil : validWorkDir,
             environment: environment,
             auth: auth,
             isNetworkOperation: isRemote
@@ -729,15 +820,17 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
             args.append(contentsOf: ["--search", searchQuery])
         }
 
-        if let repoPath, !target.contains("://") {
-            args.append(normalizePathOrURL(target, repoPath: repoPath))
+        let isRemote = SvnURLHelper.isRemoteURL(target)
+        let validRepoPath = Self.normalizedWorkingDirectoryURL(repoPath)?.path
+        if let validRepoPath, !isRemote {
+            args.append(normalizePathOrURL(target, repoPath: validRepoPath))
         } else {
             args.append(escapePegPath(target))
         }
 
         let res = try await runSvn(
             arguments: args,
-            workingDirectory: target.contains("://") ? nil : repoPath,
+            workingDirectory: isRemote ? nil : validRepoPath,
             environment: environment,
             auth: auth,
             isNetworkOperation: true
@@ -751,7 +844,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         auth: SvnAuthOverrides = SvnAuthOverrides(),
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> VcsCommandResult {
-        var args = ["checkout", options.url, PathUtils.normalize(options.destinationPath)]
+        var args = ["checkout", escapePegPath(options.url), PathUtils.normalize(options.destinationPath)]
         if let rev = options.revision, !rev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args.append(contentsOf: ["-r", cleanRevision(rev)])
         }
@@ -902,16 +995,18 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         if let revision, !revision.isEmpty {
             args.append(contentsOf: ["-r", cleanRevision(revision)])
         }
-        if let repoPath, !source.contains("://") {
-            args.append(normalizePathOrURL(source, repoPath: repoPath))
+        let isRemote = SvnURLHelper.isRemoteURL(source)
+        let validRepoPath = Self.normalizedWorkingDirectoryURL(repoPath)?.path
+        if let validRepoPath, !isRemote {
+            args.append(normalizePathOrURL(source, repoPath: validRepoPath))
         } else {
             args.append(escapePegPath(source))
         }
-        args.append(destinationURL)
+        args.append(escapePegPath(destinationURL))
 
         return try await runSvn(
             arguments: args,
-            workingDirectory: repoPath,
+            workingDirectory: isRemote ? nil : validRepoPath,
             environment: environment,
             auth: auth,
             isNetworkOperation: true,
@@ -955,6 +1050,25 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         )
     }
 
+    private func buildRevisionRangeArguments(revisionRange: String, reverseMerge: Bool) -> [(flag: String, value: String)] {
+        let rawRange = revisionRange.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawRange.isEmpty else { return [] }
+        var specs: [(String, String)] = []
+        for part in rawRange.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !part.isEmpty {
+            if part.contains(":") {
+                let bounds = part.split(separator: ":", maxSplits: 1).map { cleanRevision(String($0)) }
+                if bounds.count == 2 {
+                    let formatted = reverseMerge ? "\(bounds[1]):\(bounds[0])" : "\(bounds[0]):\(bounds[1])"
+                    specs.append(("-r", formatted))
+                }
+            } else {
+                let clean = cleanRevision(part)
+                specs.append(("-c", reverseMerge ? "-\(clean)" : clean))
+            }
+        }
+        return specs
+    }
+
     public func merge(
         repoPath: String,
         targetPath: String = ".",
@@ -977,25 +1091,12 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         switch options.mode {
         case .range:
             if options.reintegrate {
-                // Reintegrate merges the specified branch URL automatically
-                args.append(options.sourceURL1)
+                args.append(escapePegPath(options.sourceURL1))
             } else {
-                let rawRange = options.revisionRange.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !rawRange.isEmpty {
-                    for part in rawRange.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !part.isEmpty {
-                        if part.contains(":") {
-                            let bounds = part.split(separator: ":", maxSplits: 1).map { cleanRevision(String($0)) }
-                            if bounds.count == 2 {
-                                let formatted = options.reverseMerge ? "\(bounds[1]):\(bounds[0])" : "\(bounds[0]):\(bounds[1])"
-                                args.append(contentsOf: ["-r", formatted])
-                            }
-                        } else {
-                            let clean = cleanRevision(part)
-                            args.append(contentsOf: ["-c", options.reverseMerge ? "-\(clean)" : clean])
-                        }
-                    }
+                for spec in buildRevisionRangeArguments(revisionRange: options.revisionRange, reverseMerge: options.reverseMerge) {
+                    args.append(contentsOf: [spec.flag, spec.value])
                 }
-                args.append(options.sourceURL1)
+                args.append(escapePegPath(options.sourceURL1))
             }
         case .twoTrees:
             let r1 = cleanRevision(options.revision1 ?? "HEAD")
@@ -1015,6 +1116,110 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
             isNetworkOperation: true,
             onOutputLine: onOutputLine
         )
+    }
+
+    public func diffSummarizeURLs(
+        url1: String,
+        rev1: String? = nil,
+        url2: String? = nil,
+        rev2: String? = nil,
+        revisionRange: String? = nil,
+        reverseMerge: Bool = false,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides()
+    ) async throws -> [SvnDiffSummarizeItem] {
+        let cleanUrl1 = SvnURLHelper.trimTrailingSlash(url1)
+        if let url2, !url2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleanUrl2 = SvnURLHelper.trimTrailingSlash(url2)
+            let r1 = cleanRevision(rev1 ?? "HEAD")
+            let r2 = cleanRevision(rev2 ?? "HEAD")
+            let target1 = "\(cleanUrl1)@\(r1.isEmpty ? "HEAD" : r1)"
+            let target2 = "\(cleanUrl2)@\(r2.isEmpty ? "HEAD" : r2)"
+            let res = try await runSvn(
+                arguments: ["diff", "--summarize", "--xml", target1, target2],
+                environment: environment,
+                auth: auth,
+                isNetworkOperation: true
+            )
+            return try SvnXmlParsers.parseDiffSummarizeDetailedXml(Data(res.stdout.utf8), baseURL: cleanUrl1)
+        }
+
+        let specs = buildRevisionRangeArguments(revisionRange: revisionRange ?? "", reverseMerge: reverseMerge)
+        let effectiveSpecs = specs.isEmpty ? [("-r", "1:HEAD")] : specs
+        var byPath: [String: SvnDiffSummarizeItem] = [:]
+        var orderedPaths: [String] = []
+
+        for spec in effectiveSpecs {
+            let res = try await runSvn(
+                arguments: ["diff", "--summarize", "--xml", spec.flag, spec.value, escapePegPath(cleanUrl1)],
+                environment: environment,
+                auth: auth,
+                isNetworkOperation: true
+            )
+            let items = try SvnXmlParsers.parseDiffSummarizeDetailedXml(Data(res.stdout.utf8), baseURL: cleanUrl1)
+            for item in items {
+                if var existing = byPath[item.path] {
+                    existing.propsModified = existing.propsModified || item.propsModified
+                    if existing.action != "A" && item.action != "A" {
+                        existing.action = item.action
+                    }
+                    byPath[item.path] = existing
+                } else {
+                    byPath[item.path] = item
+                    orderedPaths.append(item.path)
+                }
+            }
+        }
+        return orderedPaths.compactMap { byPath[$0] }
+    }
+
+    public func mergeinfoEligibleRevisions(
+        sourceURL: String,
+        targetURL: String,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides()
+    ) async throws -> [String] {
+        try await mergeinfoRevisions(
+            showRevs: "eligible",
+            sourceURL: sourceURL,
+            targetURL: targetURL,
+            environment: environment,
+            auth: auth
+        )
+    }
+
+    public func mergeinfoMergedRevisions(
+        sourceURL: String,
+        targetURL: String,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides()
+    ) async throws -> [String] {
+        try await mergeinfoRevisions(
+            showRevs: "merged",
+            sourceURL: sourceURL,
+            targetURL: targetURL,
+            environment: environment,
+            auth: auth
+        )
+    }
+
+    private func mergeinfoRevisions(
+        showRevs: String,
+        sourceURL: String,
+        targetURL: String,
+        environment: [String: String]?,
+        auth: SvnAuthOverrides
+    ) async throws -> [String] {
+        let res = try await runSvn(
+            arguments: ["mergeinfo", "--show-revs", showRevs, escapePegPath(sourceURL), escapePegPath(targetURL)],
+            environment: environment,
+            auth: auth,
+            isNetworkOperation: true
+        )
+        return res.stdout
+            .components(separatedBy: .newlines)
+            .map { cleanRevision($0) }
+            .filter { !$0.isEmpty }
     }
 
     public func lock(
@@ -1062,6 +1267,25 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         )
     }
 
+    public func remoteUnlock(
+        urls: [String],
+        force: Bool = true,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides(),
+        onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
+    ) async throws -> VcsCommandResult {
+        var args = ["unlock"]
+        if force { args.append("--force") }
+        args.append(contentsOf: urls.map { escapePegPath($0) })
+        return try await runSvn(
+            arguments: args,
+            environment: environment,
+            auth: auth,
+            isNetworkOperation: true,
+            onOutputLine: onOutputLine
+        )
+    }
+
     public func listProperties(
         repoPath: String?,
         target: String,
@@ -1069,25 +1293,268 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         environment: [String: String]? = nil,
         auth: SvnAuthOverrides = SvnAuthOverrides()
     ) async throws -> [SvnPropertyEntry] {
-        let isRemote = target.contains("://")
+        let isRemote = SvnURLHelper.isRemoteURL(target)
+        let validRepoPath = Self.normalizedWorkingDirectoryURL(repoPath)?.path
         var args = ["proplist", "--xml", "-v"]
         if let revision, !revision.isEmpty {
             args.append(contentsOf: ["-r", cleanRevision(revision)])
         }
-        if let repoPath, !isRemote {
-            args.append(normalizePathOrURL(target, repoPath: repoPath))
+        if let validRepoPath, !isRemote {
+            args.append(normalizePathOrURL(target, repoPath: validRepoPath))
         } else {
             args.append(escapePegPath(target))
         }
 
         let res = try await runSvn(
             arguments: args,
-            workingDirectory: isRemote ? nil : repoPath,
+            workingDirectory: isRemote ? nil : validRepoPath,
             environment: environment,
             auth: auth,
             isNetworkOperation: isRemote
         )
         return try SvnXmlParsers.parsePropertiesXml(Data(res.stdout.utf8))
+    }
+
+    public func getPropertiesMap(
+        repoPath: String,
+        recursive: Bool = true,
+        propertyName: String = "svn:mergeinfo"
+    ) async throws -> [String: String] {
+        var args = ["proplist", "--xml", "-v"]
+        if recursive { args.append("-R") }
+        args.append(".")
+        let res = try await runSvn(arguments: args, workingDirectory: repoPath)
+        let byPath = try SvnXmlParsers.parsePropertiesByPathXml(Data(res.stdout.utf8))
+        var out: [String: String] = [:]
+        for (rawPath, entries) in byPath {
+            if let hit = entries.first(where: { $0.name == propertyName }) {
+                let cleanPath = rawPath.isEmpty ? "." : rawPath
+                out[cleanPath] = hit.value
+            }
+        }
+        return out
+    }
+
+    public func setRemoteProperty(
+        url: String,
+        name: String,
+        value: String,
+        message: String,
+        preferSvnmucc: Bool = true,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides(),
+        onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
+    ) async throws -> VcsCommandResult {
+        try await mutateRemoteProperty(
+            url: url,
+            name: name,
+            value: value,
+            isDelete: false,
+            message: message,
+            preferSvnmucc: preferSvnmucc,
+            environment: environment,
+            auth: auth,
+            onOutputLine: onOutputLine
+        )
+    }
+
+    public func deleteRemoteProperty(
+        url: String,
+        name: String,
+        message: String,
+        preferSvnmucc: Bool = true,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides(),
+        onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
+    ) async throws -> VcsCommandResult {
+        try await mutateRemoteProperty(
+            url: url,
+            name: name,
+            value: nil,
+            isDelete: true,
+            message: message,
+            preferSvnmucc: preferSvnmucc,
+            environment: environment,
+            auth: auth,
+            onOutputLine: onOutputLine
+        )
+    }
+
+    private func mutateRemoteProperty(
+        url: String,
+        name: String,
+        value: String?,
+        isDelete: Bool,
+        message: String,
+        preferSvnmucc: Bool,
+        environment: [String: String]?,
+        auth: SvnAuthOverrides,
+        onOutputLine: (@Sendable (String, Bool) -> Void)?
+    ) async throws -> VcsCommandResult {
+        let cleanURL = SvnURLHelper.trimTrailingSlash(url)
+        let msgText = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (isDelete ? "Delete property \(name)" : "Set property \(name)")
+            : message
+
+        if preferSvnmucc, (try? resolvedExecutable())?.svnmuccURL != nil {
+            let msgURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("reposhell-svnmucc-msg-\(UUID().uuidString).txt")
+            try msgText.write(to: msgURL, atomically: true, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: msgURL) }
+
+            if isDelete {
+                return try await runSvnmucc(
+                    arguments: ["-F", msgURL.path, "propdel", name, cleanURL],
+                    environment: environment,
+                    auth: auth,
+                    onOutputLine: onOutputLine
+                )
+            } else {
+                let valURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("reposhell-svnmucc-val-\(UUID().uuidString).txt")
+                try (value ?? "").write(to: valURL, atomically: true, encoding: .utf8)
+                defer { try? FileManager.default.removeItem(at: valURL) }
+
+                return try await runSvnmucc(
+                    arguments: ["-F", msgURL.path, "propsetf", name, valURL.path, cleanURL],
+                    environment: environment,
+                    auth: auth,
+                    onOutputLine: onOutputLine
+                )
+            }
+        }
+
+        // Fallback: zero-payload `--depth empty` temporary working copy
+        let nodeInfo = try await info(target: cleanURL, environment: environment, auth: auth)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reposhell-svn-rprop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        if nodeInfo.nodeKind == "file" {
+            guard let parentURL = SvnURLHelper.parentURL(of: cleanURL) else {
+                throw VcsError.invalidState("Cannot determine parent folder for remote file URL: \(cleanURL)")
+            }
+            let fileName = SvnURLHelper.displayName(of: cleanURL)
+            _ = try await checkout(
+                options: SvnCheckoutOptions(url: parentURL, destinationPath: tempDir.path, depth: .empty, ignoreExternals: true),
+                environment: environment,
+                auth: auth,
+                onOutputLine: onOutputLine
+            )
+            _ = try await update(
+                repoPath: tempDir.path,
+                options: SvnUpdateOptions(paths: [fileName], depth: .infinity, setDepthSticky: true, ignoreExternals: true),
+                environment: environment,
+                auth: auth,
+                onOutputLine: onOutputLine
+            )
+            if isDelete {
+                _ = try await deleteProperty(repoPath: tempDir.path, target: fileName, name: name)
+            } else {
+                _ = try await setProperty(repoPath: tempDir.path, target: fileName, name: name, value: value ?? "")
+            }
+            return try await svnCommit(
+                repoPath: tempDir.path,
+                paths: [fileName],
+                message: msgText,
+                environment: environment,
+                auth: auth,
+                onOutputLine: onOutputLine
+            )
+        } else {
+            _ = try await checkout(
+                options: SvnCheckoutOptions(url: cleanURL, destinationPath: tempDir.path, depth: .empty, ignoreExternals: true),
+                environment: environment,
+                auth: auth,
+                onOutputLine: onOutputLine
+            )
+            if isDelete {
+                _ = try await deleteProperty(repoPath: tempDir.path, target: ".", name: name)
+            } else {
+                _ = try await setProperty(repoPath: tempDir.path, target: ".", name: name, value: value ?? "")
+            }
+            return try await svnCommit(
+                repoPath: tempDir.path,
+                paths: ["."],
+                message: msgText,
+                depth: .empty,
+                environment: environment,
+                auth: auth,
+                onOutputLine: onOutputLine
+            )
+        }
+    }
+
+    public func remoteUploadFile(
+        localFilePath: String,
+        destinationURL: String,
+        message: String,
+        preferSvnmucc: Bool = true,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides(),
+        onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
+    ) async throws -> VcsCommandResult {
+        let normLocal = PathUtils.normalize(localFilePath)
+        let cleanDest = SvnURLHelper.trimTrailingSlash(destinationURL)
+        let msgText = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Upload \(URL(fileURLWithPath: normLocal).lastPathComponent)"
+            : message
+
+        if preferSvnmucc, (try? resolvedExecutable())?.svnmuccURL != nil {
+            let msgURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("reposhell-svnmucc-put-msg-\(UUID().uuidString).txt")
+            try msgText.write(to: msgURL, atomically: true, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: msgURL) }
+
+            return try await runSvnmucc(
+                arguments: ["-F", msgURL.path, "put", normLocal, cleanDest],
+                environment: environment,
+                auth: auth,
+                onOutputLine: onOutputLine
+            )
+        }
+
+        guard let parentURL = SvnURLHelper.parentURL(of: cleanDest) else {
+            throw VcsError.invalidState("Cannot determine parent folder for upload URL: \(cleanDest)")
+        }
+        let fileName = SvnURLHelper.displayName(of: cleanDest)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reposhell-svn-upload-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        _ = try await checkout(
+            options: SvnCheckoutOptions(url: parentURL, destinationPath: tempDir.path, depth: .empty, ignoreExternals: true),
+            environment: environment,
+            auth: auth,
+            onOutputLine: onOutputLine
+        )
+        _ = try? await update(
+            repoPath: tempDir.path,
+            options: SvnUpdateOptions(paths: [fileName], depth: .infinity, setDepthSticky: true, ignoreExternals: true),
+            environment: environment,
+            auth: auth,
+            onOutputLine: onOutputLine
+        )
+
+        let targetFile = tempDir.appendingPathComponent(fileName)
+        if FileManager.default.fileExists(atPath: targetFile.path) {
+            try FileManager.default.removeItem(at: targetFile)
+        }
+        try FileManager.default.copyItem(atPath: normLocal, toPath: targetFile.path)
+
+        let status = try await detailedStatus(repoPath: tempDir.path, paths: [fileName], checkRemote: false, includeIgnored: true, includeUntracked: true)
+        let isUntracked = status.items.contains { $0.item.relativePath == fileName && $0.item.status == .untracked }
+        return try await svnCommit(
+            repoPath: tempDir.path,
+            paths: [fileName],
+            message: msgText,
+            autoAddPaths: isUntracked ? [fileName] : [],
+            environment: environment,
+            auth: auth,
+            onOutputLine: onOutputLine
+        )
     }
 
     public func setProperty(
@@ -1200,7 +1667,8 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
     }
 
     public func editRevisionLog(
-        repoPath: String,
+        repoPath: String?,
+        targetURL: String? = nil,
         revision: String,
         newMessage: String,
         environment: [String: String]? = nil,
@@ -1211,9 +1679,17 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         try newMessage.write(to: msgURL, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: msgURL) }
 
+        var args = ["propset", "--revprop", "-r", cleanRevision(revision), "svn:log", "-F", msgURL.path]
+        let validWorkDir = Self.normalizedWorkingDirectoryURL(repoPath)?.path
+        if let targetURL, !targetURL.isEmpty {
+            args.append(escapePegPath(targetURL))
+        } else if let repoPath, SvnURLHelper.isRemoteURL(repoPath) {
+            args.append(escapePegPath(repoPath))
+        }
+
         return try await runSvn(
-            arguments: ["propset", "--revprop", "-r", cleanRevision(revision), "svn:log", "-F", msgURL.path],
-            workingDirectory: repoPath,
+            arguments: args,
+            workingDirectory: validWorkDir,
             environment: environment,
             auth: auth,
             isNetworkOperation: true
@@ -1254,9 +1730,10 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         environment: [String: String]? = nil,
         auth: SvnAuthOverrides = SvnAuthOverrides()
     ) async throws -> [VcsBlameLine] {
-        let isRemote = target.contains("://")
-        let normalizedTarget = (!isRemote && repoPath != nil)
-            ? normalizePathOrURL(target, repoPath: repoPath!)
+        let isRemote = SvnURLHelper.isRemoteURL(target)
+        let validRepoPath = Self.normalizedWorkingDirectoryURL(repoPath)?.path
+        let normalizedTarget = (!isRemote && validRepoPath != nil)
+            ? normalizePathOrURL(target, repoPath: validRepoPath!)
             : escapePegPath(target)
 
         var blameArgs = ["blame", "--xml"]
@@ -1282,7 +1759,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
 
         let blameRes = try await runSvn(
             arguments: blameArgs,
-            workingDirectory: isRemote ? nil : repoPath,
+            workingDirectory: isRemote ? nil : validRepoPath,
             environment: environment,
             auth: auth,
             isNetworkOperation: true
@@ -1290,12 +1767,12 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
 
         let rawContent: String
         if !isRemote, revision == nil && (revisionRange?.isEmpty ?? true) {
-            let absTarget = target.hasPrefix("/") ? PathUtils.normalize(target) : PathUtils.normalize("\(repoPath ?? "")/\(target)")
+            let absTarget = target.hasPrefix("/") ? PathUtils.normalize(target) : PathUtils.normalize("\(validRepoPath ?? "")/\(target)")
             rawContent = (try? String(contentsOfFile: absTarget, encoding: .utf8)) ?? ""
         } else {
             let catRes = try await runSvn(
                 arguments: catArgs,
-                workingDirectory: isRemote ? nil : repoPath,
+                workingDirectory: isRemote ? nil : validRepoPath,
                 environment: environment,
                 auth: auth,
                 isNetworkOperation: true

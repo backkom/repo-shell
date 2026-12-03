@@ -666,17 +666,27 @@ public enum SvnXmlParsers {
     // MARK: - svn proplist --xml -v
 
     public static func parsePropertiesXml(_ data: Data) throws -> [SvnPropertyEntry] {
+        let map = try parsePropertiesByPathXml(data)
+        if let first = map.sorted(by: { $0.key < $1.key }).first {
+            return first.value
+        }
+        return []
+    }
+
+    public static func parsePropertiesByPathXml(_ data: Data) throws -> [String: [SvnPropertyEntry]] {
         let delegate = ProplistXmlDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         guard parser.parse() else {
             throw VcsError.parseError(parser.parserError?.localizedDescription ?? "Invalid svn proplist XML")
         }
-        return delegate.properties
+        return delegate.propertiesByPath
     }
 
     private final class ProplistXmlDelegate: NSObject, XMLParserDelegate {
-        var properties: [SvnPropertyEntry] = []
+        var propertiesByPath: [String: [SvnPropertyEntry]] = [:]
+        private var currentTargetPath: String = "."
+        private var currentProperties: [SvnPropertyEntry] = []
         private var propName: String?
         private var isBase64 = false
         private var currentText = ""
@@ -689,9 +699,15 @@ public enum SvnXmlParsers {
             attributes attributeDict: [String: String] = [:]
         ) {
             currentText = ""
-            if elementName == "property" {
+            switch elementName {
+            case "target":
+                currentTargetPath = attributeDict["path"] ?? "."
+                currentProperties = []
+            case "property":
                 propName = attributeDict["name"]
                 isBase64 = attributeDict["encoding"] == "base64"
+            default:
+                break
             }
         }
 
@@ -705,17 +721,24 @@ public enum SvnXmlParsers {
             namespaceURI: String?,
             qualifiedName qName: String?
         ) {
-            if elementName == "property", let name = propName {
-                let value: String
-                if isBase64, let rawData = Data(base64Encoded: currentText.trimmingCharacters(in: .whitespacesAndNewlines)),
-                   let decoded = String(data: rawData, encoding: .utf8) {
-                    value = decoded
-                } else {
-                    value = currentText
+            switch elementName {
+            case "property":
+                if let name = propName {
+                    let value: String
+                    if isBase64, let rawData = Data(base64Encoded: currentText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                       let decoded = String(data: rawData, encoding: .utf8) {
+                        value = decoded
+                    } else {
+                        value = currentText
+                    }
+                    currentProperties.append(SvnPropertyEntry(name: name, value: value))
+                    propName = nil
+                    isBase64 = false
                 }
-                properties.append(SvnPropertyEntry(name: name, value: value))
-                propName = nil
-                isBase64 = false
+            case "target":
+                propertiesByPath[currentTargetPath] = currentProperties
+            default:
+                break
             }
             currentText = ""
         }
@@ -724,24 +747,31 @@ public enum SvnXmlParsers {
     // MARK: - svn diff --summarize --xml
 
     public static func parseDiffSummarizeXml(_ data: Data, baseURL: String? = nil) throws -> [VcsChangedPath] {
+        let detailed = try parseDiffSummarizeDetailedXml(data, baseURL: baseURL)
+        return detailed.map { VcsChangedPath(action: $0.action, path: $0.path) }
+    }
+
+    public static func parseDiffSummarizeDetailedXml(_ data: Data, baseURL: String? = nil) throws -> [SvnDiffSummarizeItem] {
         let delegate = DiffSummarizeXmlDelegate(baseURL: baseURL)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         guard parser.parse() else {
             throw VcsError.parseError(parser.parserError?.localizedDescription ?? "Invalid svn diff --summarize XML")
         }
-        return delegate.paths
+        return delegate.items
     }
 
     private final class DiffSummarizeXmlDelegate: NSObject, XMLParserDelegate {
         let baseURL: String?
-        var paths: [VcsChangedPath] = []
+        var items: [SvnDiffSummarizeItem] = []
         private var itemAction = "M"
+        private var itemKind = "file"
+        private var propsModified = false
         private var currentText = ""
 
         init(baseURL: String?) {
             if let baseURL, !baseURL.isEmpty {
-                self.baseURL = baseURL.hasSuffix("/") ? baseURL : "\(baseURL)/"
+                self.baseURL = SvnURLHelper.trimTrailingSlash(baseURL)
             } else {
                 self.baseURL = nil
             }
@@ -758,12 +788,14 @@ public enum SvnXmlParsers {
             if elementName == "path" {
                 let item = attributeDict["item"] ?? "modified"
                 let props = attributeDict["props"] ?? "none"
+                itemKind = attributeDict["kind"] ?? "file"
+                propsModified = (props == "modified")
                 switch item {
                 case "added": itemAction = "A"
                 case "deleted": itemAction = "D"
                 case "replaced": itemAction = "R"
                 case "modified": itemAction = "M"
-                default: itemAction = (props == "modified") ? "M" : "M"
+                default: itemAction = "M"
                 }
             }
         }
@@ -779,12 +811,25 @@ public enum SvnXmlParsers {
             qualifiedName qName: String?
         ) {
             if elementName == "path" {
-                var rel = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let baseURL, rel.hasPrefix(baseURL) {
-                    rel = String(rel.dropFirst(baseURL.count))
+                let raw = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rel: String
+                if let baseURL, let stripped = SvnURLHelper.relativePath(of: raw, under: baseURL) {
+                    if stripped.isEmpty && itemKind == "file" {
+                        rel = SvnURLHelper.displayName(of: raw)
+                    } else {
+                        rel = stripped
+                    }
+                } else {
+                    rel = SvnURLHelper.decodePath(raw)
                 }
-                if !rel.isEmpty {
-                    paths.append(VcsChangedPath(action: itemAction, path: rel))
+                if !rel.isEmpty || propsModified {
+                    let finalPath = rel.isEmpty ? "." : rel
+                    items.append(SvnDiffSummarizeItem(
+                        action: itemAction,
+                        kind: itemKind,
+                        path: finalPath,
+                        propsModified: propsModified
+                    ))
                 }
             }
             currentText = ""

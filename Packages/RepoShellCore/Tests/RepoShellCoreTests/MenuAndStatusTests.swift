@@ -72,7 +72,7 @@ final class MenuAndStatusTests: XCTestCase {
             if case .item(let action, let title) = $0 { return (action, title) }
             return nil
         }
-        XCTAssertTrue(items.contains(where: { $0.0 == .gitCommit && $0.1.contains("feature/x") }))
+        XCTAssertTrue(items.contains(where: { $0.0 == .gitCommit && $0.1 == "Git Commit" }))
         XCTAssertTrue(items.contains(where: { $0.0 == .abortMerge }))
         XCTAssertTrue(items.contains(where: { $0.0 == .resolveConflicts }))
         XCTAssertTrue(items.contains(where: { $0.0 == .diffWithLater && $0.1.contains("bar.swift") }))
@@ -113,7 +113,7 @@ final class MenuAndStatusTests: XCTestCase {
         }
         XCTAssertEqual(topActions, [.gitCommit, .gitPull, .gitFetch, .gitPush, .showLog])
         if case .item(_, let commitTitle) = partitioned.topLevel[0] {
-            XCTAssertTrue(commitTitle.contains("master"))
+            XCTAssertEqual(commitTitle, "Git Commit")
         } else {
             XCTFail("Expected commit item first in topLevel")
         }
@@ -250,7 +250,7 @@ final class MenuAndStatusTests: XCTestCase {
             if case .item(let action, let title) = $0 { return (action, title) }
             return nil
         }
-        XCTAssertTrue(items.contains(where: { $0.0 == .svnCommit && $0.1.contains("trunk (r42)") }))
+        XCTAssertTrue(items.contains(where: { $0.0 == .svnCommit && $0.1 == "SVN Commit" }))
         XCTAssertTrue(items.contains(where: { $0.0 == .svnUpdate }))
         XCTAssertTrue(items.contains(where: { $0.0 == .svnUpdateToRevision }))
         XCTAssertTrue(items.contains(where: { $0.0 == .resolveConflicts }))

@@ -244,4 +244,335 @@ final class SvnProviderIntegrationTests: XCTestCase {
         XCTAssertFalse(changed.contains("/a.txt"))
         XCTAssertFalse(changed.contains("/dir/c.txt"))
     }
+
+    func testRemotePropertiesAndUploadWithSvnmuccAndSparseFallback() async throws {
+        let resolved = try? SvnExecutableResolver.resolve(preferences: AppPreferences())
+        guard let resolved, SvnExecutableResolver.resolveSvnadmin() != nil else {
+            throw XCTSkip("svn or svnadmin executable not found")
+        }
+
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let provider = SvnProvider()
+        let repoStorage = root.appendingPathComponent("svn-rprop-repo", isDirectory: true)
+        _ = try await provider.createRepository(at: repoStorage.path)
+        let repoURL = SvnURLHelper.trimTrailingSlash(URL(fileURLWithPath: repoStorage.path).absoluteString)
+
+        _ = try await provider.remoteMakeDirectory(url: "\(repoURL)/trunk", message: "init trunk")
+        _ = try await provider.remoteMakeDirectory(url: "\(repoURL)/libs", message: "init libs")
+
+        // Upload a file via remoteUploadFile (tests both adding and updating, including `@` in filename)
+        let localIcon = root.appendingPathComponent("icon@2x.png")
+        try Data("PNG_V1".utf8).write(to: localIcon)
+        let iconRemoteURL = "\(repoURL)/trunk/icon@2x.png"
+        _ = try await provider.remoteUploadFile(localFilePath: localIcon.path, destinationURL: iconRemoteURL, message: "upload icon v1")
+
+        // Test remote property edit via `--depth empty` fallback explicitly (`preferSvnmucc: false`)
+        _ = try await provider.setRemoteProperty(
+            url: "\(repoURL)/trunk",
+            name: "svn:externals",
+            value: "^/libs vendor_libs\n",
+            message: "set externals via fallback",
+            preferSvnmucc: false
+        )
+        let propsAfterFallback = try await provider.listProperties(repoPath: nil, target: "\(repoURL)/trunk")
+        XCTAssertEqual(propsAfterFallback.first(where: { $0.name == "svn:externals" })?.value, "^/libs vendor_libs\n")
+
+        _ = try await provider.setRemoteProperty(
+            url: iconRemoteURL,
+            name: "svn:mime-type",
+            value: "image/png",
+            message: "set mime-type via fallback",
+            preferSvnmucc: false
+        )
+        let fileProps = try await provider.listProperties(repoPath: nil, target: iconRemoteURL)
+        XCTAssertEqual(fileProps.first(where: { $0.name == "svn:mime-type" })?.value.trimmingCharacters(in: .whitespacesAndNewlines), "image/png")
+
+        _ = try await provider.deleteRemoteProperty(
+            url: iconRemoteURL,
+            name: "svn:mime-type",
+            message: "delete mime-type via fallback",
+            preferSvnmucc: false
+        )
+        let filePropsDeleted = try await provider.listProperties(repoPath: nil, target: iconRemoteURL)
+        XCTAssertFalse(filePropsDeleted.contains(where: { $0.name == "svn:mime-type" }))
+
+        // Test remote property edit & upload via svnmucc when installed
+        if resolved.svnmuccURL != nil {
+            _ = try await provider.setRemoteProperty(
+                url: "\(repoURL)/trunk",
+                name: "svn:externals",
+                value: "-r 2 ^/libs@2 vendor_libs\n",
+                message: "set externals via svnmucc",
+                preferSvnmucc: true
+            )
+            let propsAfterMucc = try await provider.listProperties(repoPath: nil, target: "\(repoURL)/trunk")
+            XCTAssertEqual(propsAfterMucc.first(where: { $0.name == "svn:externals" })?.value, "-r 2 ^/libs@2 vendor_libs\n")
+
+            _ = try await provider.deleteRemoteProperty(
+                url: "\(repoURL)/trunk",
+                name: "svn:externals",
+                message: "delete externals via svnmucc",
+                preferSvnmucc: true
+            )
+            let propsAfterMuccDel = try await provider.listProperties(repoPath: nil, target: "\(repoURL)/trunk")
+            XCTAssertFalse(propsAfterMuccDel.contains(where: { $0.name == "svn:externals" }))
+
+            try Data("PNG_V2".utf8).write(to: localIcon)
+            _ = try await provider.remoteUploadFile(
+                localFilePath: localIcon.path,
+                destinationURL: iconRemoteURL,
+                message: "update icon v2 via svnmucc",
+                preferSvnmucc: true
+            )
+            let downloaded = root.appendingPathComponent("downloaded.png")
+            try await provider.extractFile(repoPath: "", path: iconRemoteURL, revision: "HEAD", to: downloaded.path)
+            XCTAssertEqual(try Data(contentsOf: downloaded), Data("PNG_V2".utf8))
+        }
+    }
+
+    func testSmartSparseRemoteMergeSameRepoConflictForeignAndSingleFile() async throws {
+        guard (try? SvnExecutableResolver.resolve(preferences: AppPreferences())) != nil,
+              SvnExecutableResolver.resolveSvnadmin() != nil else {
+            throw XCTSkip("svn or svnadmin executable not found")
+        }
+
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let provider = SvnProvider()
+        let mergeTempRoot = root.appendingPathComponent("merge-temp", isDirectory: true)
+        let mergeService = SvnRemoteMergeService(svnProvider: provider, tempRoot: mergeTempRoot)
+
+        // Setup primary repository with large untouched assets + special-character files
+        let repoA = root.appendingPathComponent("repoA", isDirectory: true)
+        _ = try await provider.createRepository(at: repoA.path)
+        let urlA = SvnURLHelper.trimTrailingSlash(URL(fileURLWithPath: repoA.path).absoluteString)
+        _ = try await provider.remoteMakeDirectory(url: "\(urlA)/trunk", message: "init trunk")
+        _ = try await provider.remoteMakeDirectory(url: "\(urlA)/branches", message: "init branches")
+
+        let wcTrunk = root.appendingPathComponent("wc-trunk", isDirectory: true)
+        _ = try await provider.checkout(options: SvnCheckoutOptions(url: "\(urlA)/trunk", destinationPath: wcTrunk.path))
+
+        let largeDir = wcTrunk.appendingPathComponent("LargeUntouchedAssets", isDirectory: true)
+        let configDir = wcTrunk.appendingPathComponent("Config", isDirectory: true)
+        let specialDir = wcTrunk.appendingPathComponent("Special Folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: largeDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: specialDir, withIntermediateDirectories: true)
+
+        try Data("BIG_UNTOUCHED".utf8).write(to: largeDir.appendingPathComponent("big.bin"))
+        try "{\"v\":1}\n".write(to: configDir.appendingPathComponent("app.json"), atomically: true, encoding: .utf8)
+        try Data("KEEP_UNTOUCHED".utf8).write(to: configDir.appendingPathComponent("untouched.bin"))
+        try Data("ICON_V1".utf8).write(to: specialDir.appendingPathComponent("icon@2x.png"))
+
+        _ = try await provider.add(repoPath: wcTrunk.path, paths: [largeDir.path, configDir.path, specialDir.path])
+        _ = try await provider.svnCommit(repoPath: wcTrunk.path, paths: [wcTrunk.path], message: "seed assets")
+
+        let featURL = "\(urlA)/branches/feat"
+        let releaseURL = "\(urlA)/branches/release"
+        _ = try await provider.branchOrTag(repoPath: nil, source: "\(urlA)/trunk", destinationURL: featURL, message: "create feat")
+        _ = try await provider.branchOrTag(repoPath: nil, source: "\(urlA)/trunk", destinationURL: releaseURL, message: "create release")
+
+        // Modify Config/app.json, Special Folder/icon@2x.png, and add NewDir/added.txt on feat
+        let wcFeat = root.appendingPathComponent("wc-feat", isDirectory: true)
+        _ = try await provider.checkout(options: SvnCheckoutOptions(url: featURL, destinationPath: wcFeat.path))
+        try "{\"v\":2,\"feat\":true}\n".write(to: wcFeat.appendingPathComponent("Config/app.json"), atomically: true, encoding: .utf8)
+        try Data("ICON_V2".utf8).write(to: wcFeat.appendingPathComponent("Special Folder/icon@2x.png"))
+        let newDir = wcFeat.appendingPathComponent("NewDir", isDirectory: true)
+        try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
+        try "hello from feat\n".write(to: newDir.appendingPathComponent("added.txt"), atomically: true, encoding: .utf8)
+        _ = try await provider.add(repoPath: wcFeat.path, paths: [newDir.path])
+        _ = try await provider.svnCommit(repoPath: wcFeat.path, paths: [wcFeat.path], message: "feat changes")
+        let featLog = try await provider.svnLog(target: featURL, limit: 1)
+        let featCommitRev = try XCTUnwrap(featLog.first?.hash)
+
+        // 1. Smart Sparse Same-Repo Merge (sync eligible automatically) + Commit
+        let syncOpts = SvnMergeOptions(mode: .range, sourceURL1: featURL, revisionRange: "")
+        let analysis = try await mergeService.analyzeMerge(targetURL: releaseURL, options: syncOpts)
+        XCTAssertFalse(analysis.isForeignRepository)
+        XCTAssertEqual(analysis.eligibleRevisions, [featCommitRev])
+        XCTAssertEqual(
+            Set(analysis.affectedItems.map(\.path)),
+            ["Config/app.json", "Special Folder/icon@2x.png", "NewDir", "NewDir/added.txt"]
+        )
+
+        let session = try await mergeService.prepareAndMerge(targetURL: releaseURL, options: syncOpts, analysis: analysis)
+        let tempWCURL = URL(fileURLWithPath: session.tempWorkingCopyPath)
+        // Untouched large assets and sibling files must NOT be downloaded
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempWCURL.appendingPathComponent("LargeUntouchedAssets/big.bin").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempWCURL.appendingPathComponent("Config/untouched.bin").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempWCURL.appendingPathComponent("Config/app.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempWCURL.appendingPathComponent("NewDir/added.txt").path))
+        XCTAssertTrue(session.conflictedItems.isEmpty)
+
+        // Verify zero child subtree mergeinfo & clean inheritable root mergeinfo without `*`
+        let mergeinfoMap = try await provider.getPropertiesMap(repoPath: session.tempWorkingCopyPath, recursive: true, propertyName: "svn:mergeinfo")
+        let childKeys = mergeinfoMap.keys.filter { $0 != "." && !$0.isEmpty }
+        XCTAssertTrue(childKeys.isEmpty, "Expected zero child subtree mergeinfo, got: \(childKeys)")
+        let rootMergeinfo = try XCTUnwrap(mergeinfoMap["."])
+        XCTAssertFalse(rootMergeinfo.contains("*"), "Root mergeinfo should be inheritable without '*': \(rootMergeinfo)")
+        XCTAssertTrue(rootMergeinfo.contains(featCommitRev))
+
+        _ = try await mergeService.commitSession(session, message: "Merge feat r\(featCommitRev) into release")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.tempWorkingCopyPath))
+
+        let extractedAppJson = root.appendingPathComponent("rel-app.json")
+        try await provider.extractFile(repoPath: "", path: "\(releaseURL)/Config/app.json", revision: "HEAD", to: extractedAppJson.path)
+        XCTAssertEqual(try String(contentsOf: extractedAppJson, encoding: .utf8), "{\"v\":2,\"feat\":true}\n")
+
+        // 2. Conflict Detection + Resolution (`theirsFull`) + Commit
+        let wcRelease = root.appendingPathComponent("wc-release", isDirectory: true)
+        _ = try await provider.checkout(options: SvnCheckoutOptions(url: releaseURL, destinationPath: wcRelease.path))
+        try "{\"v\":3,\"on\":\"release\"}\n".write(to: wcRelease.appendingPathComponent("Config/app.json"), atomically: true, encoding: .utf8)
+        _ = try await provider.svnCommit(repoPath: wcRelease.path, paths: [wcRelease.path], message: "release edit")
+
+        try "{\"v\":3,\"on\":\"feat\"}\n".write(to: wcFeat.appendingPathComponent("Config/app.json"), atomically: true, encoding: .utf8)
+        _ = try await provider.svnCommit(repoPath: wcFeat.path, paths: [wcFeat.path], message: "feat conflicting edit")
+        let conflictLog = try await provider.svnLog(target: featURL, limit: 1)
+        let conflictRev = try XCTUnwrap(conflictLog.first?.hash)
+
+        let conflictOpts = SvnMergeOptions(mode: .range, sourceURL1: featURL, revisionRange: conflictRev, accept: .postpone)
+        let conflictSession = try await mergeService.prepareAndMerge(targetURL: releaseURL, options: conflictOpts)
+        XCTAssertEqual(conflictSession.conflictedItems.map(\.item.relativePath), ["Config/app.json"])
+
+        let resolvedSession = try await mergeService.resolveConflict(
+            in: conflictSession,
+            paths: conflictSession.conflictedItems.map(\.item.absolutePath),
+            accept: .theirsFull
+        )
+        XCTAssertTrue(resolvedSession.conflictedItems.isEmpty)
+        _ = try await mergeService.commitSession(resolvedSession, message: "Merge conflicting r\(conflictRev) taking theirs")
+
+        let extractedResolved = root.appendingPathComponent("rel-resolved.json")
+        try await provider.extractFile(repoPath: "", path: "\(releaseURL)/Config/app.json", revision: "HEAD", to: extractedResolved.path)
+        XCTAssertEqual(try String(contentsOf: extractedResolved, encoding: .utf8), "{\"v\":3,\"on\":\"feat\"}\n")
+
+        // 3. Cross-Repository (Foreign Repo, Different UUID) Sparse Remote Merge + Commit
+        let repoB = root.appendingPathComponent("repoB", isDirectory: true)
+        _ = try await provider.createRepository(at: repoB.path)
+        let urlB = SvnURLHelper.trimTrailingSlash(URL(fileURLWithPath: repoB.path).absoluteString)
+        _ = try await provider.remoteMakeDirectory(url: "\(urlB)/trunk", message: "init repoB trunk")
+        let wcB = root.appendingPathComponent("wc-repoB", isDirectory: true)
+        _ = try await provider.checkout(options: SvnCheckoutOptions(url: "\(urlB)/trunk", destinationPath: wcB.path))
+        let cfgB = wcB.appendingPathComponent("Config", isDirectory: true)
+        try FileManager.default.createDirectory(at: cfgB, withIntermediateDirectories: true)
+        try "{\"v\":1}\n".write(to: cfgB.appendingPathComponent("app.json"), atomically: true, encoding: .utf8)
+        _ = try await provider.add(repoPath: wcB.path, paths: [cfgB.path])
+        _ = try await provider.svnCommit(repoPath: wcB.path, paths: [wcB.path], message: "seed repoB")
+
+        // Empty range must fail for foreign repo
+        do {
+            _ = try await mergeService.analyzeMerge(
+                targetURL: "\(urlB)/trunk",
+                options: SvnMergeOptions(mode: .range, sourceURL1: featURL, revisionRange: "")
+            )
+            XCTFail("Expected foreign merge without revision range to fail")
+        } catch let err as VcsError {
+            if case .invalidState = err {} else { XCTFail("Unexpected VcsError: \(err)") }
+        }
+
+        let foreignOpts = SvnMergeOptions(mode: .range, sourceURL1: featURL, revisionRange: featCommitRev)
+        let foreignAnalysis = try await mergeService.analyzeMerge(targetURL: "\(urlB)/trunk", options: foreignOpts)
+        XCTAssertTrue(foreignAnalysis.isForeignRepository)
+        let foreignSession = try await mergeService.prepareAndMerge(targetURL: "\(urlB)/trunk", options: foreignOpts, analysis: foreignAnalysis)
+        _ = try await mergeService.commitSession(foreignSession, message: "Foreign merge r\(featCommitRev) from repoA")
+
+        let extractedB = root.appendingPathComponent("repoB-added.txt")
+        try await provider.extractFile(repoPath: "", path: "\(urlB)/trunk/NewDir/added.txt", revision: "HEAD", to: extractedB.path)
+        XCTAssertEqual(try String(contentsOf: extractedB, encoding: .utf8), "hello from feat\n")
+
+        // 4. Single-file Remote Merge + Commit
+        try "{\"v\":4,\"single\":true}\n".write(to: wcFeat.appendingPathComponent("Config/app.json"), atomically: true, encoding: .utf8)
+        _ = try await provider.svnCommit(repoPath: wcFeat.path, paths: [wcFeat.path], message: "single file change")
+        let singleLog = try await provider.svnLog(target: featURL, limit: 1)
+        let singleRev = try XCTUnwrap(singleLog.first?.hash)
+
+        let singleFileOpts = SvnMergeOptions(mode: .range, sourceURL1: "\(featURL)/Config/app.json", revisionRange: singleRev)
+        let singleSession = try await mergeService.prepareAndMerge(targetURL: "\(releaseURL)/Config/app.json", options: singleFileOpts)
+        XCTAssertFalse(singleSession.isSparseWC)
+        _ = try await mergeService.commitSession(singleSession, message: "Single file merge r\(singleRev)")
+
+        let extractedSingle = root.appendingPathComponent("rel-single.json")
+        try await provider.extractFile(repoPath: "", path: "\(releaseURL)/Config/app.json", revision: "HEAD", to: extractedSingle.path)
+        XCTAssertEqual(try String(contentsOf: extractedSingle, encoding: .utf8), "{\"v\":4,\"single\":true}\n")
+    }
+
+    func testFetchMergeinfoSummaryForSubdirectoriesAndForeignRepo() async throws {
+        guard (try? SvnExecutableResolver.resolve(preferences: AppPreferences())) != nil,
+              SvnExecutableResolver.resolveSvnadmin() != nil else {
+            throw XCTSkip("svn or svnadmin executable not found")
+        }
+
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let provider = SvnProvider()
+        let mergeService = SvnRemoteMergeService(
+            svnProvider: provider,
+            tempRoot: root.appendingPathComponent("merge-temp", isDirectory: true)
+        )
+
+        let repoA = root.appendingPathComponent("repoA", isDirectory: true)
+        _ = try await provider.createRepository(at: repoA.path)
+        let urlA = SvnURLHelper.trimTrailingSlash(URL(fileURLWithPath: repoA.path).absoluteString)
+        _ = try await provider.remoteMakeDirectory(url: "\(urlA)/trunk", message: "init trunk")
+        _ = try await provider.remoteMakeDirectory(url: "\(urlA)/tags", message: "init tags")
+
+        let wcTrunk = root.appendingPathComponent("wc-trunk", isDirectory: true)
+        _ = try await provider.checkout(options: SvnCheckoutOptions(url: "\(urlA)/trunk", destinationPath: wcTrunk.path))
+        let preDir = wcTrunk.appendingPathComponent("PrestreamingAssets", isDirectory: true)
+        try FileManager.default.createDirectory(at: preDir, withIntermediateDirectories: true)
+        try "v1\n".write(to: preDir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        _ = try await provider.add(repoPath: wcTrunk.path, paths: [preDir.path])
+        _ = try await provider.svnCommit(repoPath: wcTrunk.path, paths: [wcTrunk.path], message: "seed PrestreamingAssets")
+
+        let tag1URL = "\(urlA)/tags/0.4.28_1"
+        let tag2URL = "\(urlA)/tags/0.4.28_2"
+        _ = try await provider.branchOrTag(repoPath: nil, source: "\(urlA)/trunk", destinationURL: tag1URL, message: "tag 1")
+        _ = try await provider.branchOrTag(repoPath: nil, source: "\(urlA)/trunk", destinationURL: tag2URL, message: "tag 2")
+
+        let wcTag1 = root.appendingPathComponent("wc-tag1", isDirectory: true)
+        _ = try await provider.checkout(options: SvnCheckoutOptions(url: tag1URL, destinationPath: wcTag1.path))
+        try "v2\n".write(to: wcTag1.appendingPathComponent("PrestreamingAssets/a.txt"), atomically: true, encoding: .utf8)
+        _ = try await provider.svnCommit(repoPath: wcTag1.path, paths: [wcTag1.path], message: "change A")
+        let revALog = try await provider.svnLog(target: "\(tag1URL)/PrestreamingAssets", limit: 1)
+        let revA = try XCTUnwrap(revALog.first?.hash)
+
+        try "b1\n".write(to: wcTag1.appendingPathComponent("PrestreamingAssets/b.txt"), atomically: true, encoding: .utf8)
+        _ = try await provider.add(repoPath: wcTag1.path, paths: [wcTag1.appendingPathComponent("PrestreamingAssets/b.txt").path])
+        _ = try await provider.svnCommit(repoPath: wcTag1.path, paths: [wcTag1.path], message: "change B")
+        let revBLog = try await provider.svnLog(target: "\(tag1URL)/PrestreamingAssets", limit: 1)
+        let revB = try XCTUnwrap(revBLog.first?.hash)
+
+        let srcSubURL = "\(tag1URL)/PrestreamingAssets"
+        let tgtSubURL = "\(tag2URL)/PrestreamingAssets"
+
+        let initialSummary = try await mergeService.fetchMergeinfoSummary(sourceURL: srcSubURL, targetURL: tgtSubURL)
+        XCTAssertFalse(initialSummary.isForeignRepository)
+        XCTAssertTrue(initialSummary.mergedRevisions.isEmpty)
+        XCTAssertEqual(initialSummary.eligibleRevisions, Set([revA, revB]))
+
+        let mergeOpts = SvnMergeOptions(mode: .range, sourceURL1: srcSubURL, revisionRange: revA)
+        let session = try await mergeService.prepareAndMerge(targetURL: tgtSubURL, options: mergeOpts)
+        _ = try await mergeService.commitSession(session, message: "Merge r\(revA) into tag2/PrestreamingAssets")
+
+        let updatedSummary = try await mergeService.fetchMergeinfoSummary(sourceURL: srcSubURL, targetURL: tgtSubURL)
+        XCTAssertFalse(updatedSummary.isForeignRepository)
+        XCTAssertTrue(updatedSummary.mergedRevisions.contains(revA))
+        XCTAssertFalse(updatedSummary.eligibleRevisions.contains(revA))
+        XCTAssertTrue(updatedSummary.eligibleRevisions.contains(revB))
+
+        // Foreign repository (different UUID)
+        let repoB = root.appendingPathComponent("repoB", isDirectory: true)
+        _ = try await provider.createRepository(at: repoB.path)
+        let urlB = SvnURLHelper.trimTrailingSlash(URL(fileURLWithPath: repoB.path).absoluteString)
+        _ = try await provider.remoteMakeDirectory(url: "\(urlB)/trunk", message: "init repoB")
+
+        let foreignSummary = try await mergeService.fetchMergeinfoSummary(sourceURL: "\(urlB)/trunk", targetURL: "\(urlA)/trunk")
+        XCTAssertTrue(foreignSummary.isForeignRepository)
+        XCTAssertTrue(foreignSummary.mergedRevisions.isEmpty)
+        XCTAssertTrue(foreignSummary.eligibleRevisions.isEmpty)
+    }
 }

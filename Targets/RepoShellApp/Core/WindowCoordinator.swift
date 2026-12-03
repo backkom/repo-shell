@@ -615,12 +615,26 @@ final class WindowCoordinator {
 
         case .svnCommit:
             guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            let repoRoot = PathUtils.normalize(repo)
+            let targets = Set(selectedPaths.map(PathUtils.normalize))
+                .filter { PathUtils.isPath($0, insideOrEqualTo: repoRoot) }
+            let hasSelectedDirectory = targets.contains { path in
+                var isDirectory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+            }
+            let scopePaths = hasSelectedDirectory && !targets.contains(repoRoot) ? targets.sorted() : []
+            let windowKey = (["svn-commit-\(repo)"] + scopePaths).joined(separator: "\0")
             presentWindow(
-                key: "svn-commit-\(repo)",
+                key: windowKey,
                 title: L("SVN Commit", "SVN 提交") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
                 size: NSSize(width: 820, height: 600),
                 autosave: "SvnCommitWindow",
-                view: SvnCommitWindowView(repoPath: repo, preselectedPaths: selectedPaths)
+                view: SvnCommitWindowView(
+                    repoPath: repo,
+                    preselectedPaths: selectedPaths,
+                    scopePaths: scopePaths,
+                    windowKey: windowKey
+                )
             )
 
         case .svnCheckout:
@@ -673,12 +687,7 @@ final class WindowCoordinator {
 
         case .svnBranchTag:
             guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            presentWindow(
-                key: "svn-branch-\(repo)",
-                title: L("SVN Branch / Tag", "SVN 分支 / 标签") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
-                size: NSSize(width: 560, height: 420),
-                view: SvnBranchTagWindowView(repoPath: repo)
-            )
+            openSvnBranchTag(repoPath: repo, windowKeyOverride: "svn-branch-\(repo)")
 
         case .svnSwitch:
             guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
@@ -720,12 +729,7 @@ final class WindowCoordinator {
         case .svnInfo:
             guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
             let target = selectedPaths.first ?? repo
-            presentWindow(
-                key: "svn-info-\(target)",
-                title: L("SVN Info", "SVN 信息") + " — \(URL(fileURLWithPath: target).lastPathComponent)",
-                size: NSSize(width: 620, height: 470),
-                view: SvnInfoWindowView(repoPath: repo, targetPath: target)
-            )
+            openSvnInfo(repoPath: repo, target: target, isRemoteURL: false)
 
         case .svnUpgrade:
             guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
@@ -764,12 +768,7 @@ final class WindowCoordinator {
         case .svnProperties:
             guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
             let target = selectedPaths.first ?? repo
-            presentWindow(
-                key: "svn-props-\(target)",
-                title: L("SVN Properties", "SVN 属性") + " — \(URL(fileURLWithPath: target).lastPathComponent)",
-                size: NSSize(width: 680, height: 460),
-                view: SvnPropertiesWindowView(repoPath: repo, target: target)
-            )
+            openSvnProperties(repoPath: repo, target: target, isRemoteURL: false)
 
         case .svnRelocate:
             guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
@@ -876,10 +875,12 @@ final class WindowCoordinator {
         hideAuthorAndDate: Bool,
         vcsType: VcsType? = nil
     ) {
-        let resolvedType = vcsType ?? self.vcsType(for: repoPath)
+        let isRemoteSvn = SvnURLHelper.isRemoteURL(filePath)
+        let resolvedType = vcsType ?? (isRemoteSvn ? .svn : self.vcsType(for: repoPath))
+        let displayName = isRemoteSvn ? SvnURLHelper.displayName(of: filePath) : URL(fileURLWithPath: filePath).lastPathComponent
         presentWindow(
             key: "blame-res-\(filePath)-\(revision)",
-            title: L("Blame", "追溯") + ": \(URL(fileURLWithPath: filePath).lastPathComponent) (\(revision))",
+            title: L("Blame", "追溯") + ": \(displayName) (\(revision))",
             size: NSSize(width: 920, height: 620),
             view: BlameResultWindowView(
                 repoPath: repoPath,
@@ -922,14 +923,31 @@ final class WindowCoordinator {
         }
     }
 
+    func openSvnCompareURLs(
+        repoPath: String?,
+        url1: String,
+        rev1: String = "HEAD",
+        url2: String,
+        rev2: String = "HEAD"
+    ) {
+        let titleName = "\(SvnURLHelper.displayName(of: url1))@\(rev1) ↔ \(SvnURLHelper.displayName(of: url2))@\(rev2)"
+        presentWindow(
+            key: "svn-compare-urls-\(url1)-\(rev1)-\(url2)-\(rev2)",
+            title: L("Compare URLs", "路径对比") + " — \(titleName)",
+            size: NSSize(width: 820, height: 560),
+            view: SvnCompareRevisionsWindowView(
+                repoPath: repoPath,
+                initialRev1: rev1,
+                initialRev2: rev2,
+                url1: url1,
+                url2: url2
+            )
+        )
+    }
+
     func openRepoBrowser(repoPath: String, revision: String) {
         if vcsType(for: repoPath) == .svn {
-            presentWindow(
-                key: "svn-browser-\(repoPath)-\(revision)",
-                title: L("Repo-browser", "版本库浏览器") + " (\(revision))",
-                size: NSSize(width: 860, height: 580),
-                view: SvnRepoBrowserWindowView(repoPath: repoPath, initialRevision: revision)
-            )
+            openSvnRepoBrowser(repoPath: repoPath, revision: revision)
         } else {
             presentWindow(
                 key: "browser-\(repoPath)-\(revision)",
@@ -940,14 +958,137 @@ final class WindowCoordinator {
         }
     }
 
-    func openSvnLog(repoPath: String?, target: String?) {
-        let base = repoPath ?? target ?? ""
+    func openSvnRepoBrowser(
+        repoPath: String? = nil,
+        initialURL: String = "",
+        revision: String = "HEAD",
+        forceNewWindow: Bool = false
+    ) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        let key = forceNewWindow
+            ? "svn-browser-\(UUID().uuidString)"
+            : "svn-browser-\(validRepo ?? initialURL)-\(revision)"
+        let titleSuffix = initialURL.isEmpty ? "" : " — \(SvnURLHelper.displayName(of: initialURL))"
         presentWindow(
-            key: "svn-log-\(base)-\(target ?? "")",
-            title: L("Show Log", "显示日志") + (repoPath.map { " — \(URL(fileURLWithPath: $0).lastPathComponent)" } ?? ""),
+            key: key,
+            title: L("Repo-browser", "版本库浏览器") + " (\(revision))" + titleSuffix,
+            size: NSSize(width: 920, height: 620),
+            view: SvnRepoBrowserWindowView(repoPath: validRepo, initialURL: initialURL, initialRevision: revision)
+        )
+    }
+
+    func openSvnLog(repoPath: String?, target: String?) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        let suffix: String
+        if let target, SvnURLHelper.isRemoteURL(target) {
+            suffix = " — \(SvnURLHelper.displayName(of: target))"
+        } else if let validRepo {
+            suffix = " — \(URL(fileURLWithPath: validRepo).lastPathComponent)"
+        } else {
+            suffix = ""
+        }
+        presentWindow(
+            key: "svn-log-\(validRepo ?? "")-\(target ?? "")",
+            title: L("Show Log", "显示日志") + suffix,
             size: NSSize(width: 960, height: 680),
             autosave: "SvnLogWindow",
-            view: SvnLogWindowView(repoPath: base, initialPathFilter: target)
+            view: SvnLogWindowView(repoPath: validRepo, initialPathFilter: target)
+        )
+    }
+
+    func openSvnRemoteMerge(
+        repoPath: String?,
+        initialSourceURL: String = "",
+        initialTargetURL: String = "",
+        initialRevisionRange: String = "",
+        initialReverseMerge: Bool = false,
+        lockTarget: Bool? = nil,
+        onCommitted: (() -> Void)? = nil
+    ) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        let trimmedTarget = initialTargetURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLockTarget = lockTarget ?? !trimmedTarget.isEmpty
+        let windowKey = "svn-remote-merge-\(UUID().uuidString)"
+        let title = trimmedTarget.isEmpty
+            ? L("SVN Remote Merge (No Checkout)", "SVN 远端合并（免签出）")
+            : L("SVN Remote Merge", "SVN 远端合并") + " → \(SvnURLHelper.displayName(of: trimmedTarget))"
+        presentWindow(
+            key: windowKey,
+            title: title,
+            size: NSSize(width: 1080, height: 720),
+            autosave: "SvnRemoteMergeWindow",
+            view: SvnRemoteMergeWindowView(
+                windowKey: windowKey,
+                repoPath: validRepo,
+                initialSourceURL: initialSourceURL,
+                initialTargetURL: initialTargetURL,
+                initialRevisionRange: initialRevisionRange,
+                initialReverseMerge: initialReverseMerge,
+                lockTarget: effectiveLockTarget,
+                onCommitted: onCommitted
+            )
+        )
+    }
+
+    func openSvnProperties(
+        repoPath: String?,
+        target: String,
+        isRemoteURL: Bool,
+        onModified: (() -> Void)? = nil
+    ) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        let effectiveRemote = isRemoteURL || SvnURLHelper.isRemoteURL(target)
+        let titleName = effectiveRemote ? SvnURLHelper.displayName(of: target) : URL(fileURLWithPath: target).lastPathComponent
+        presentWindow(
+            key: "svn-props-\(target)",
+            title: L("Properties", "属性") + " — \(titleName)",
+            size: NSSize(width: 720, height: 490),
+            view: SvnPropertiesWindowView(
+                repoPath: validRepo,
+                target: target,
+                isRemoteURL: effectiveRemote,
+                onModified: onModified
+            )
+        )
+    }
+
+    func openSvnInfo(repoPath: String?, target: String, isRemoteURL: Bool = false) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        let effectiveRemote = isRemoteURL || SvnURLHelper.isRemoteURL(target)
+        let titleName = effectiveRemote ? SvnURLHelper.displayName(of: target) : URL(fileURLWithPath: target).lastPathComponent
+        presentWindow(
+            key: "svn-info-\(target)",
+            title: L("SVN Info", "SVN 信息") + " — \(titleName)",
+            size: NSSize(width: 620, height: 470),
+            view: SvnInfoWindowView(repoPath: validRepo, targetPath: target, isRemoteURL: effectiveRemote)
+        )
+    }
+
+    func openSvnBranchTag(
+        repoPath: String?,
+        initialSourceURL: String? = nil,
+        initialRepoRootURL: String? = nil,
+        initialRevision: String = "HEAD",
+        windowKeyOverride: String? = nil,
+        onCompleted: (() -> Void)? = nil
+    ) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        let key = windowKeyOverride ?? "svn-branch-\(initialSourceURL ?? validRepo ?? UUID().uuidString)"
+        let titleSuffix = initialSourceURL.map { " — \(SvnURLHelper.displayName(of: $0))" }
+            ?? validRepo.map { " — \(URL(fileURLWithPath: $0).lastPathComponent)" }
+            ?? ""
+        presentWindow(
+            key: key,
+            title: L("SVN Branch / Tag", "SVN 分支 / 标签") + titleSuffix,
+            size: NSSize(width: 580, height: 450),
+            view: SvnBranchTagWindowView(
+                repoPath: validRepo,
+                initialSourceURL: initialSourceURL,
+                initialRepoRootURL: initialRepoRootURL,
+                initialRevision: initialRevision,
+                windowKey: key,
+                onCompleted: onCompleted
+            )
         )
     }
 
@@ -990,8 +1131,15 @@ final class WindowCoordinator {
 
     // MARK: - Diff & Task Helpers
 
-    func openDiffWithRevision(repoPath: String, filePath: String, revision: String, rightTitle: String) {
-        let isSvn = vcsType(for: repoPath) == .svn
+    func openDiffWithRevision(
+        repoPath: String,
+        filePath: String,
+        revision: String,
+        rightTitle: String,
+        vcsType: VcsType? = nil
+    ) {
+        let isRemote = SvnURLHelper.isRemoteURL(filePath)
+        let isSvn = (vcsType ?? (isRemote ? .svn : self.vcsType(for: repoPath))) == .svn
         Task {
             let ext = URL(fileURLWithPath: filePath).pathExtension
             let name = URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
@@ -1000,9 +1148,13 @@ final class WindowCoordinator {
                 .appendingPathComponent("\(name)_\(revision.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
             do {
                 if isSvn {
-                    try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+                    let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
+                    try await AppContainer.shared.runSvnInteractive(
+                        repoPath: validRepo,
+                        targetURL: isRemote ? filePath : nil
+                    ) { env, auth in
                         try await AppContainer.shared.svnProvider.extractFile(
-                            repoPath: repoPath,
+                            repoPath: validRepo ?? "",
                             path: filePath,
                             revision: revision,
                             to: tempFile.path,
@@ -1020,8 +1172,18 @@ final class WindowCoordinator {
         }
     }
 
-    func openDiffBetweenRevisions(repoPath: String, filePath: String, leftRev: String, rightRev: String) {
-        let isSvn = vcsType(for: repoPath) == .svn
+    func openDiffBetweenRevisions(
+        repoPath: String,
+        filePath: String,
+        leftRev: String,
+        rightRev: String,
+        vcsType: VcsType? = nil
+    ) {
+        if SvnURLHelper.isRemoteURL(filePath) {
+            openDiffBetweenURLs(repoPath: repoPath, leftURL: filePath, leftRev: leftRev, rightURL: filePath, rightRev: rightRev)
+            return
+        }
+        let isSvn = (vcsType ?? self.vcsType(for: repoPath)) == .svn
         Task {
             let ext = URL(fileURLWithPath: filePath).pathExtension
             let name = URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
@@ -1032,9 +1194,13 @@ final class WindowCoordinator {
                 .appendingPathComponent("\(name)_\(rightRev.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
             do {
                 if isSvn {
-                    try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+                    let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
+                    try await AppContainer.shared.runSvnInteractive(
+                        repoPath: validRepo,
+                        targetURL: SvnURLHelper.isRemoteURL(repoPath) ? repoPath : nil
+                    ) { env, auth in
                         try await AppContainer.shared.svnProvider.extractFile(
-                            repoPath: repoPath,
+                            repoPath: validRepo ?? "",
                             path: filePath,
                             revision: leftRev,
                             to: tempLeft.path,
@@ -1042,7 +1208,7 @@ final class WindowCoordinator {
                             auth: auth
                         )
                         try await AppContainer.shared.svnProvider.extractFile(
-                            repoPath: repoPath,
+                            repoPath: validRepo ?? "",
                             path: filePath,
                             revision: rightRev,
                             to: tempRight.path,
@@ -1055,6 +1221,56 @@ final class WindowCoordinator {
                     try await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: rightRev, to: tempRight.path)
                 }
                 launchDiffFiles(leftPath: tempLeft.path, rightPath: tempRight.path, leftTitle: leftRev, rightTitle: rightRev)
+            } catch {
+                AlertHelper.showError(error)
+            }
+        }
+    }
+
+    func openDiffBetweenURLs(
+        repoPath: String?,
+        leftURL: String,
+        leftRev: String,
+        rightURL: String,
+        rightRev: String
+    ) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        Task {
+            let dispName = SvnURLHelper.displayName(of: rightURL)
+            let ext = URL(fileURLWithPath: dispName).pathExtension
+            let stem = URL(fileURLWithPath: dispName).deletingPathExtension().lastPathComponent
+            let suffix = ext.isEmpty ? "" : ".\(ext)"
+            let tempLeft = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(stem)_\(leftRev.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
+            let tempRight = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(stem)_\(rightRev.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
+            do {
+                try await AppContainer.shared.runSvnInteractive(repoPath: validRepo, targetURL: leftURL) { env, auth in
+                    try await AppContainer.shared.svnProvider.extractFile(
+                        repoPath: validRepo ?? "",
+                        path: leftURL,
+                        revision: leftRev,
+                        to: tempLeft.path,
+                        environment: env,
+                        auth: auth
+                    )
+                }
+                try await AppContainer.shared.runSvnInteractive(repoPath: validRepo, targetURL: rightURL) { env, auth in
+                    try await AppContainer.shared.svnProvider.extractFile(
+                        repoPath: validRepo ?? "",
+                        path: rightURL,
+                        revision: rightRev,
+                        to: tempRight.path,
+                        environment: env,
+                        auth: auth
+                    )
+                }
+                launchDiffFiles(
+                    leftPath: tempLeft.path,
+                    rightPath: tempRight.path,
+                    leftTitle: "\(SvnURLHelper.displayName(of: leftURL))@\(leftRev)",
+                    rightTitle: "\(dispName)@\(rightRev)"
+                )
             } catch {
                 AlertHelper.showError(error)
             }

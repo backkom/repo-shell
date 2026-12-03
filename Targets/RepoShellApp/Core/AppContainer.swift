@@ -21,6 +21,7 @@ final class AppContainer: ObservableObject {
     let changelistStore: ChangelistStore
     let hiddenFilesStore: HiddenFilesStore
     let recentHistoryStore: RecentHistoryStore
+    let svnRemoteMergeService: SvnRemoteMergeService
     let windowCoordinator: WindowCoordinator
     let updateController: AppUpdateController
     @Published private(set) var isFinderExtensionEnabled: Bool?
@@ -57,6 +58,7 @@ final class AppContainer: ObservableObject {
         self.changelistStore = ChangelistStore(storage: storage)
         self.hiddenFilesStore = HiddenFilesStore(storage: storage)
         self.recentHistoryStore = RecentHistoryStore(storage: storage)
+        self.svnRemoteMergeService = SvnRemoteMergeService(svnProvider: svnProvider)
         self.windowCoordinator = WindowCoordinator()
         self.updateController = AppUpdateController(storage: storage)
         self.isFinderExtensionEnabled = FIFinderSyncController.isExtensionEnabled ? true : nil
@@ -85,6 +87,7 @@ final class AppContainer: ObservableObject {
     func startBackgroundServices() {
         statusEngine.start()
         updateController.start()
+        svnRemoteMergeService.cleanupStaleWorkspaces()
         if distributedStatusObserver == nil {
             distributedStatusObserver = DistributedNotificationCenter.default().addObserver(
                 forName: AppConstants.DistributedNotification.statusDidUpdate.cfName,
@@ -160,12 +163,38 @@ final class AppContainer: ObservableObject {
         targetURL: String? = nil,
         _ operation: @escaping @Sendable ([String: String], SvnAuthOverrides) async throws -> T
     ) async throws -> T {
-        let env = authManager.svnEnvironment(for: repoPath)
-        var effectiveURL = targetURL
-        if effectiveURL == nil, let repoPath {
-            effectiveURL = (try? await svnProvider.info(target: repoPath, workingDirectory: repoPath))?.url
+        let validRepoPath: String? = repoPath.flatMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!trimmed.isEmpty && !SvnURLHelper.isRemoteURL(trimmed)) ? trimmed : nil
         }
-        var auth = authManager.svnAuthOverrides(for: repoPath, targetURL: effectiveURL)
+
+        var effectiveURL = targetURL.flatMap { $0.isEmpty ? nil : $0 }
+        if effectiveURL == nil, let rawRepo = repoPath, SvnURLHelper.isRemoteURL(rawRepo) {
+            effectiveURL = rawRepo
+        }
+
+        var localRepoURL: String?
+        if let validRepoPath {
+            localRepoURL = (try? await svnProvider.info(target: validRepoPath, workingDirectory: validRepoPath))?.url
+            if effectiveURL == nil {
+                effectiveURL = localRepoURL
+            }
+        }
+
+        // Only bind credentials to validRepoPath if targetURL shares its host (or no separate targetURL host differs).
+        let credentialRepoPath: String? = {
+            guard let validRepoPath else { return nil }
+            guard let eff = effectiveURL,
+                  let effHost = URL(string: eff)?.host?.lowercased(),
+                  let wcHost = localRepoURL.flatMap({ URL(string: $0)?.host?.lowercased() }),
+                  !effHost.isEmpty, !wcHost.isEmpty else {
+                return validRepoPath
+            }
+            return effHost == wcHost ? validRepoPath : nil
+        }()
+
+        let env = authManager.svnEnvironment(for: credentialRepoPath)
+        var auth = authManager.svnAuthOverrides(for: credentialRepoPath, targetURL: effectiveURL)
 
         var attempts = 0
         while true {
@@ -206,7 +235,7 @@ final class AppContainer: ObservableObject {
                     let req = AskpassIPCRequest(
                         kind: .credential,
                         prompt: realm ?? detail,
-                        repoPath: repoPath ?? "",
+                        repoPath: credentialRepoPath ?? "",
                         remoteHost: host,
                         protocolName: "svn",
                         defaultUsername: auth.username ?? ""
@@ -218,10 +247,10 @@ final class AppContainer: ObservableObject {
                     auth.username = resp.username
                     auth.password = resp.secret
                     if resp.saveToKeychain {
-                        if let repoPath {
+                        if let credentialRepoPath {
                             let cfg = RepoAuthConfig(mode: .userPassword, username: resp.username)
-                            repositoryManager.updateAuthConfig(for: repoPath, authConfig: cfg)
-                            authManager.saveCredentials(repoPath: repoPath, authConfig: cfg, secret: resp.secret)
+                            repositoryManager.updateAuthConfig(for: credentialRepoPath, authConfig: cfg)
+                            authManager.saveCredentials(repoPath: credentialRepoPath, authConfig: cfg, secret: resp.secret)
                         } else if let key = effectiveURL ?? realm {
                             authManager.saveSvnUrlCredentials(
                                 hostOrUrl: key,

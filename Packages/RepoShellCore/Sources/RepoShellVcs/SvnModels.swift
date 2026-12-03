@@ -194,6 +194,123 @@ public struct SvnPropertyEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SvnDiffSummarizeItem: Identifiable, Equatable, Sendable {
+    public var id: String { "\(action):\(kind):\(path)" }
+    public var action: String
+    public var kind: String
+    public var path: String
+    public var propsModified: Bool
+
+    public init(action: String, kind: String, path: String, propsModified: Bool = false) {
+        self.action = action
+        self.kind = kind
+        self.path = path
+        self.propsModified = propsModified
+    }
+}
+
+public struct SvnRemoteMergeAnalysis: Sendable {
+    public var sourceInfo: SvnInfoResult
+    public var targetInfo: SvnInfoResult
+    public var isForeignRepository: Bool
+    public var resolvedRevisionRange: String
+    public var eligibleRevisions: [String]
+    public var affectedItems: [SvnDiffSummarizeItem]
+    public var requiresFullCheckoutWarning: Bool
+    public var warningMessage: String?
+
+    public init(
+        sourceInfo: SvnInfoResult,
+        targetInfo: SvnInfoResult,
+        isForeignRepository: Bool,
+        resolvedRevisionRange: String,
+        eligibleRevisions: [String],
+        affectedItems: [SvnDiffSummarizeItem],
+        requiresFullCheckoutWarning: Bool = false,
+        warningMessage: String? = nil
+    ) {
+        self.sourceInfo = sourceInfo
+        self.targetInfo = targetInfo
+        self.isForeignRepository = isForeignRepository
+        self.resolvedRevisionRange = resolvedRevisionRange
+        self.eligibleRevisions = eligibleRevisions
+        self.affectedItems = affectedItems
+        self.requiresFullCheckoutWarning = requiresFullCheckoutWarning
+        self.warningMessage = warningMessage
+    }
+}
+
+public struct SvnMergeinfoSummary: Sendable, Equatable {
+    public var isForeignRepository: Bool
+    public var sourceInfo: SvnInfoResult
+    public var targetInfo: SvnInfoResult
+    public var mergedRevisions: Set<String>
+    public var eligibleRevisions: Set<String>
+
+    public init(
+        isForeignRepository: Bool,
+        sourceInfo: SvnInfoResult,
+        targetInfo: SvnInfoResult,
+        mergedRevisions: Set<String>,
+        eligibleRevisions: Set<String>
+    ) {
+        self.isForeignRepository = isForeignRepository
+        self.sourceInfo = sourceInfo
+        self.targetInfo = targetInfo
+        self.mergedRevisions = mergedRevisions
+        self.eligibleRevisions = eligibleRevisions
+    }
+}
+
+public struct SvnRemoteMergeSession: Sendable {
+    public var id: UUID
+    public var tempWorkingCopyPath: String
+    public var sourceURL: String
+    public var targetURL: String
+    public var targetRepoRootURL: String
+    public var isSparseWC: Bool
+    public var isForeignRepository: Bool
+    public var strategyDescription: String
+    public var statusItems: [SvnDetailedStatusItem]
+    public var conflictedItems: [SvnDetailedStatusItem]
+    public var skippedPaths: [String]
+    public var mergeinfoNormalized: Bool
+    public var suggestedCommitMessage: String
+    public var rawMergeOutput: String
+
+    public init(
+        id: UUID = UUID(),
+        tempWorkingCopyPath: String,
+        sourceURL: String,
+        targetURL: String,
+        targetRepoRootURL: String,
+        isSparseWC: Bool,
+        isForeignRepository: Bool,
+        strategyDescription: String,
+        statusItems: [SvnDetailedStatusItem],
+        conflictedItems: [SvnDetailedStatusItem],
+        skippedPaths: [String],
+        mergeinfoNormalized: Bool,
+        suggestedCommitMessage: String,
+        rawMergeOutput: String
+    ) {
+        self.id = id
+        self.tempWorkingCopyPath = tempWorkingCopyPath
+        self.sourceURL = sourceURL
+        self.targetURL = targetURL
+        self.targetRepoRootURL = targetRepoRootURL
+        self.isSparseWC = isSparseWC
+        self.isForeignRepository = isForeignRepository
+        self.strategyDescription = strategyDescription
+        self.statusItems = statusItems
+        self.conflictedItems = conflictedItems
+        self.skippedPaths = skippedPaths
+        self.mergeinfoNormalized = mergeinfoNormalized
+        self.suggestedCommitMessage = suggestedCommitMessage
+        self.rawMergeOutput = rawMergeOutput
+    }
+}
+
 public struct SvnCheckoutOptions: Sendable {
     public var url: String
     public var destinationPath: String

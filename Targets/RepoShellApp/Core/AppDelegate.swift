@@ -332,6 +332,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         initItem.target = self
         fileMenu.addItem(initItem)
         fileMenu.addItem(.separator())
+        let svnBrowserItem = NSMenuItem(title: L("SVN Repo-browser…", "SVN 版本库浏览器…"), action: #selector(menuSvnRepoBrowserAction), keyEquivalent: "")
+        svnBrowserItem.target = self
+        fileMenu.addItem(svnBrowserItem)
         let svnCheckoutItem = NSMenuItem(title: L("SVN Checkout…", "SVN 签出…"), action: #selector(menuSvnCheckoutAction), keyEquivalent: "")
         svnCheckoutItem.target = self
         fileMenu.addItem(svnCheckoutItem)
@@ -380,6 +383,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let folder = AlertHelper.pickFolder(title: L("Choose folder to initialize Git repository", "选择要初始化 Git 版本库的文件夹")) {
             AppContainer.shared.windowCoordinator.dispatch(action: .gitInit, repoPath: nil, targetDir: folder.path, selectedPaths: [folder.path])
         }
+    }
+
+    @objc private func menuSvnRepoBrowserAction() {
+        AppContainer.shared.windowCoordinator.openSvnRepoBrowser(repoPath: nil, initialURL: "", forceNewWindow: true)
     }
 
     @objc private func menuSvnCheckoutAction() {

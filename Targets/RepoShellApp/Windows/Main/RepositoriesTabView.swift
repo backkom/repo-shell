@@ -207,6 +207,9 @@ struct RepositoriesTabView: View {
                         }
                     }
                     Divider()
+                    Button(L("Open SVN Repo-browser…", "打开 SVN 版本库浏览器…")) {
+                        AppContainer.shared.windowCoordinator.openSvnRepoBrowser(repoPath: nil, initialURL: "", forceNewWindow: true)
+                    }
                     Button(L("SVN Checkout…", "SVN 签出…")) {
                         let home = FileManager.default.homeDirectoryForCurrentUser.path
                         AppContainer.shared.windowCoordinator.dispatch(action: .svnCheckout, repoPath: nil, targetDir: home, selectedPaths: [])

@@ -4,17 +4,20 @@ import RepoShellShared
 public struct ResolvedSvnExecutable: Equatable, Sendable {
     public var executableURL: URL
     public var svnadminURL: URL?
+    public var svnmuccURL: URL?
     public var extraEnvironment: [String: String]
     public var isBundled: Bool
 
     public init(
         executableURL: URL,
         svnadminURL: URL? = nil,
+        svnmuccURL: URL? = nil,
         extraEnvironment: [String: String] = [:],
         isBundled: Bool = false
     ) {
         self.executableURL = executableURL
         self.svnadminURL = svnadminURL
+        self.svnmuccURL = svnmuccURL
         self.extraEnvironment = extraEnvironment
         self.isBundled = isBundled
     }
@@ -47,9 +50,12 @@ public enum SvnExecutableResolver {
                 }
                 let adminBin = root.appendingPathComponent("bin/svnadmin", isDirectory: false)
                 let adminURL = fm.isExecutableFile(atPath: adminBin.path) ? adminBin : resolveSvnadmin(near: bin)
+                let muccBin = root.appendingPathComponent("bin/svnmucc", isDirectory: false)
+                let muccURL = fm.isExecutableFile(atPath: muccBin.path) ? muccBin : resolveSvnmucc(near: bin)
                 return ResolvedSvnExecutable(
                     executableURL: bin,
                     svnadminURL: adminURL,
+                    svnmuccURL: muccURL,
                     extraEnvironment: env,
                     isBundled: true
                 )
@@ -80,6 +86,7 @@ public enum SvnExecutableResolver {
                 return ResolvedSvnExecutable(
                     executableURL: url,
                     svnadminURL: resolveSvnadmin(near: url),
+                    svnmuccURL: resolveSvnmucc(near: url),
                     extraEnvironment: env,
                     isBundled: false
                 )
@@ -92,16 +99,24 @@ public enum SvnExecutableResolver {
     }
 
     public static func resolveSvnadmin(near svnURL: URL? = nil) -> URL? {
+        resolveSiblingBinary(named: "svnadmin", near: svnURL)
+    }
+
+    public static func resolveSvnmucc(near svnURL: URL? = nil) -> URL? {
+        resolveSiblingBinary(named: "svnmucc", near: svnURL)
+    }
+
+    private static func resolveSiblingBinary(named name: String, near svnURL: URL? = nil) -> URL? {
         let fm = FileManager.default
         var candidates: [String] = []
         if let svnURL {
-            let sibling = svnURL.deletingLastPathComponent().appendingPathComponent("svnadmin").path
+            let sibling = svnURL.deletingLastPathComponent().appendingPathComponent(name).path
             candidates.append(sibling)
         }
         candidates.append(contentsOf: [
-            "/opt/homebrew/bin/svnadmin",
-            "/usr/local/bin/svnadmin",
-            "/usr/bin/svnadmin"
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            "/usr/bin/\(name)"
         ])
         for path in candidates {
             if fm.isExecutableFile(atPath: path) {

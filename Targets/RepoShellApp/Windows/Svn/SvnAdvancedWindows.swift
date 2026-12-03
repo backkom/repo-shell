@@ -6,6 +6,14 @@ import RepoShellServices
 
 // MARK: - SVN Repo-browser
 
+private struct SvnExternalDisplayItem: Identifiable, Equatable {
+    var id: String {
+        "\(entry.localPath)::\(entry.url)::\(entry.operativeRevision)::\(entry.pegRevision)"
+    }
+    let entry: SvnExternalEntry
+    let resolvedURL: String?
+}
+
 struct SvnRepoBrowserWindowView: View {
     let repoPath: String?
     var initialURL: String = ""
@@ -15,25 +23,44 @@ struct SvnRepoBrowserWindowView: View {
     @State private var revision: String = "HEAD"
     @State private var repoRootURL: String = ""
     @State private var entries: [VcsTreeEntry] = []
+    @State private var externalEntries: [SvnExternalDisplayItem] = []
+    @State private var selectedNode: SvnBrowserTreeNode? = nil
+    @State private var expandedNodeIDs: Set<String> = []
     @State private var folderCache: [String: [VcsTreeEntry]] = [:]
-    @State private var expandedURLs: Set<String> = []
-    @State private var selectedEntryID: String?
+    @State private var externalCache: [String: [SvnExternalDisplayItem]] = [:]
+    @State private var loadingTreeKeys: Set<String> = []
+    @State private var loadingTreeCounts: [String: Int] = [:]
+    @State private var repoRootCache: [String: String] = [:]
+    @State private var lastLoadedRevision: String = "HEAD"
+    @State private var selectedEntryIDs: Set<String> = []
+    @State private var markedURL: String? = nil
     @State private var isLoading: Bool = false
     @State private var loadTask: Task<Void, Never>?
     @State private var promptMode: BrowserPromptMode?
+    @State private var recentURLs: [String] = []
+    @State private var localRepoURLs: [(name: String, url: String)] = []
 
     enum BrowserPromptMode: Identifiable {
-        case mkdir
+        case mkdir(parentURL: String)
         case copyOrMove(sourceURL: String, isMove: Bool)
         case delete(urls: [String])
+        case uploadFile(localFile: URL, destinationDirURL: String)
 
         var id: String {
             switch self {
-            case .mkdir: return "mkdir"
+            case .mkdir(let parentURL): return "mkdir-\(parentURL)"
             case .copyOrMove(let s, let m): return "\(m ? "move" : "copy")-\(s)"
-            case .delete(let u): return "del-\(u.joined())"
+            case .delete(let u): return "del-\(u.joined(separator: ","))"
+            case .uploadFile(let f, let d): return "upload-\(f.path)-\(d)"
             }
         }
+    }
+
+    private var validRepoPath: String? {
+        guard let repoPath else { return nil }
+        let trimmed = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !SvnURLHelper.isRemoteURL(trimmed) else { return nil }
+        return trimmed
     }
 
     var body: some View {
@@ -46,18 +73,59 @@ struct SvnRepoBrowserWindowView: View {
                     Image(systemName: "chevron.left")
                 }
                 .disabled(!canNavigateUp)
+                .help(L("Parent Folder", "上一级目录"))
 
-                TextField(L("SVN URL…", "SVN 地址…"), text: $currentURL)
+                TextField(L("SVN URL (e.g. https://svn.example.com/repo/trunk)…", "SVN 地址（如 https://svn.example.com/repo/trunk）…"), text: $currentURL)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { loadDirectory() }
+                    .onSubmit { submitURLBar() }
+
+                if !localRepoURLs.isEmpty || !recentURLs.isEmpty {
+                    Menu {
+                        if !localRepoURLs.isEmpty {
+                            Section(L("Monitored SVN Repositories", "本地监控的 SVN 仓库")) {
+                                ForEach(localRepoURLs, id: \.url) { item in
+                                    Button("\(item.name) — \(item.url)") {
+                                        switchToRootURL(item.url)
+                                    }
+                                }
+                            }
+                        }
+                        if !recentURLs.isEmpty {
+                            Section(L("Recent URLs", "最近访问的 URL")) {
+                                ForEach(recentURLs, id: \.self) { url in
+                                    Button(url) {
+                                        switchToRootURL(url)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                    .help(L("Recent / Repository URLs", "最近地址 / 仓库地址"))
+                }
 
                 TextField("HEAD", text: $revision)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 80)
-                    .onSubmit { loadDirectory() }
+                    .frame(width: 76)
+                    .onSubmit { submitURLBar() }
 
-                Button(L("Go", "转到")) { loadDirectory() }
+                Button(L("Go", "转到")) { submitURLBar() }
                     .buttonStyle(.borderedProminent)
+
+                Button {
+                    AppContainer.shared.windowCoordinator.openSvnRepoBrowser(
+                        repoPath: validRepoPath,
+                        initialURL: currentURL,
+                        revision: effectiveRevision,
+                        forceNewWindow: true
+                    )
+                } label: {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                }
+                .help(L("Open New Repo-browser Window", "新建版本库浏览器窗口"))
             }
             .padding(10)
 
@@ -66,34 +134,102 @@ struct SvnRepoBrowserWindowView: View {
             // Toolbar
             HStack(spacing: 8) {
                 Button {
-                    promptMode = .mkdir
+                    promptMode = .mkdir(parentURL: currentURL)
                 } label: {
                     Label(L("New Folder…", "新建文件夹…"), systemImage: "folder.badge.plus")
                 }
+                .disabled(currentURL.isEmpty)
+
+                Button {
+                    promptUploadFile(to: currentURL)
+                } label: {
+                    Label(L("Upload File…", "上传文件…"), systemImage: "arrow.up.doc")
+                }
+                .disabled(currentURL.isEmpty)
+
+                Button {
+                    AppContainer.shared.windowCoordinator.openSvnLog(repoPath: validRepoPath, target: selectedURLOrCurrent)
+                } label: {
+                    Label(L("Show Log", "显示日志"), systemImage: "clock.arrow.circlepath")
+                }
+                .disabled(selectedURLOrCurrent.isEmpty)
+
+                Button {
+                    let target = selectedURLOrCurrent
+                    let preSource = (markedURL != nil && SvnURLHelper.trimTrailingSlash(markedURL!) != SvnURLHelper.trimTrailingSlash(target))
+                        ? markedURL!
+                        : ""
+                    AppContainer.shared.windowCoordinator.openSvnRemoteMerge(
+                        repoPath: validRepoPath,
+                        initialSourceURL: preSource,
+                        initialTargetURL: target,
+                        lockTarget: true,
+                        onCommitted: { reloadActiveDirectory() }
+                    )
+                } label: {
+                    Label(L("Merge into Here…", "合并到此路径…"), systemImage: "arrow.triangle.merge")
+                }
+                .disabled(selectedURLOrCurrent.isEmpty)
+
+                Button {
+                    let propTarget = selectedURLOrCurrent
+                    AppContainer.shared.windowCoordinator.openSvnProperties(
+                        repoPath: validRepoPath,
+                        target: propTarget,
+                        isRemoteURL: true,
+                        onModified: {
+                            invalidateCache(for: propTarget)
+                            reloadActiveDirectory(invalidateCache: false)
+                        }
+                    )
+                } label: {
+                    Label(L("Properties…", "属性…"), systemImage: "slider.horizontal.3")
+                }
+                .disabled(selectedURLOrCurrent.isEmpty)
 
                 Button {
                     AppContainer.shared.windowCoordinator.openSvnCheckout(initialURL: selectedURLOrCurrent)
                 } label: {
                     Label(L("Checkout…", "签出…"), systemImage: "arrow.down.doc")
                 }
+                .disabled(selectedURLOrCurrent.isEmpty)
 
                 Button {
-                    AppContainer.shared.windowCoordinator.openSvnExport(source: selectedURLOrCurrent, revision: revision)
+                    AppContainer.shared.windowCoordinator.openSvnExport(source: selectedURLOrCurrent, repoPath: validRepoPath, revision: effectiveRevision)
                 } label: {
                     Label(L("Export…", "导出…"), systemImage: "square.and.arrow.up")
                 }
+                .disabled(selectedURLOrCurrent.isEmpty)
 
                 Spacer()
 
-                if let entry = selectedEntry {
-                    Button(L("Copy / Branch…", "拷贝 / 分支…")) {
-                        promptMode = .copyOrMove(sourceURL: urlForEntry(entry), isMove: false)
+                if selectedEntries.count == 2 {
+                    Button(L("Compare Selected…", "对比所选两项…")) {
+                        AppContainer.shared.windowCoordinator.openSvnCompareURLs(
+                            repoPath: validRepoPath,
+                            url1: urlForEntry(selectedEntries[0]),
+                            rev1: effectiveRevision,
+                            url2: urlForEntry(selectedEntries[1]),
+                            rev2: effectiveRevision
+                        )
                     }
-                    Button(L("Move / Rename…", "移动 / 重命名…")) {
+                } else if let entry = singleSelectedEntry {
+                    Button(L("Branch / Tag…", "分支 / 标签…")) {
+                        AppContainer.shared.windowCoordinator.openSvnBranchTag(
+                            repoPath: validRepoPath,
+                            initialSourceURL: urlForEntry(entry),
+                            initialRepoRootURL: effectiveRepoRootForSelected,
+                            initialRevision: effectiveRevision,
+                            onCompleted: { reloadActiveDirectory() }
+                        )
+                    }
+                    Button(L("Rename / Move…", "重命名 / 移动…")) {
                         promptMode = .copyOrMove(sourceURL: urlForEntry(entry), isMove: true)
                     }
+                }
+                if !selectedEntries.isEmpty {
                     Button(L("Delete…", "删除…")) {
-                        promptMode = .delete(urls: [urlForEntry(entry)])
+                        promptMode = .delete(urls: selectedEntries.map { urlForEntry($0) })
                     }
                 }
             }
@@ -103,59 +239,58 @@ struct SvnRepoBrowserWindowView: View {
 
             Divider()
 
-            // Breadcrumb bar
-            if !currentURL.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "server.rack")
+            // Marked Source/Compare Bar
+            if let marked = markedURL {
+                HStack(spacing: 8) {
+                    Image(systemName: "pin.fill")
                         .font(.caption)
                         .foregroundColor(.accentColor)
-                    let rootBase = effectiveRootURL
-                    Button(URL(string: rootBase)?.lastPathComponent ?? rootBase) {
-                        selectTreeURL(rootBase)
-                    }
-                    .buttonStyle(.link)
-                    let relSegs = relativeBreadcrumbSegments
-                    ForEach(Array(relSegs.enumerated()), id: \.offset) { idx, seg in
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9))
-                            .foregroundColor(.secondary)
-                        Button(seg) {
-                            let target = ([rootBase] + relSegs[0...idx]).joined(separator: "/")
-                            selectTreeURL(target)
-                        }
-                        .buttonStyle(.link)
-                    }
+                    Text(L("Marked:", "已标记：") + " \(marked)")
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Spacer()
+                    if !selectedURLOrCurrent.isEmpty && SvnURLHelper.trimTrailingSlash(selectedURLOrCurrent) != SvnURLHelper.trimTrailingSlash(marked) {
+                        Button(L("Merge Marked → Selected", "合并已标记 → 当前")) {
+                            AppContainer.shared.windowCoordinator.openSvnRemoteMerge(
+                                repoPath: validRepoPath,
+                                initialSourceURL: marked,
+                                initialTargetURL: selectedURLOrCurrent,
+                                lockTarget: true,
+                                onCommitted: { reloadActiveDirectory() }
+                            )
+                        }
+                        Button(L("Compare with Marked", "与已标记对比")) {
+                            AppContainer.shared.windowCoordinator.openSvnCompareURLs(
+                                repoPath: validRepoPath,
+                                url1: marked,
+                                rev1: effectiveRevision,
+                                url2: selectedURLOrCurrent,
+                                rev2: effectiveRevision
+                            )
+                        }
+                    }
+                    Button(L("Clear", "清除")) {
+                        markedURL = nil
+                    }
                 }
-                .font(.system(size: 12))
+                .controlSize(.mini)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+                .background(Color.accentColor.opacity(0.08))
 
+                Divider()
+            }
+
+            // Breadcrumb bar
+            if !currentURL.isEmpty {
+                breadcrumbBar
                 Divider()
             }
 
             HSplitView {
                 // Left Pane: Remote SVN Folder Tree
-                ScrollView {
-                    if !effectiveRootURL.isEmpty {
-                        LazyVStack(alignment: .leading, spacing: 1) {
-                            SvnFolderTreeRow(
-                                folderURL: effectiveRootURL,
-                                name: URL(string: effectiveRootURL)?.lastPathComponent ?? effectiveRootURL,
-                                depth: 0,
-                                currentURL: currentURL,
-                                expandedURLs: $expandedURLs,
-                                folderCache: folderCache,
-                                onSelect: selectTreeURL,
-                                onToggleExpand: toggleExpandTree
-                            )
-                        }
-                        .padding(6)
-                    }
-                }
-                .frame(minWidth: 185, idealWidth: 225, maxWidth: 320)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.35))
+                folderTreePane
 
                 // Right Pane: Directory Listing Table
                 VStack(spacing: 0) {
@@ -169,80 +304,122 @@ struct SvnRepoBrowserWindowView: View {
                         spacing: 8
                     )
 
-                    if isLoading && entries.isEmpty {
+                    if currentURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        standaloneWelcomeView
+                    } else if isLoading && entries.isEmpty && externalEntries.isEmpty {
                         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if entries.isEmpty {
+                    } else if entries.isEmpty && externalEntries.isEmpty {
                         EmptyStateBox(
                             systemImage: "sidebar.squares.left",
                             title: L("Empty Directory", "空目录"),
                             subtitle: currentURL
                         )
+                        .contextMenu {
+                            remoteContextMenu(
+                                for: currentURL,
+                                name: SvnURLHelper.displayName(of: currentURL),
+                                isDirectory: true,
+                                multiTargetURLs: [currentURL],
+                                treeNode: selectedNode
+                            )
+                        }
                     } else {
-                        List(entries, selection: $selectedEntryID) { entry in
-                            SvnRepoBrowserRowView(entry: entry)
-                                .equatable()
-                                .onListRowDoubleClick {
-                                    if entry.kind == .tree {
-                                        selectTreeURL(urlForEntry(entry))
-                                    } else {
-                                        extractAndOpen(entry)
+                        List(selection: $selectedEntryIDs) {
+                            ForEach(entries) { entry in
+                                SvnRepoBrowserRowView(entry: entry)
+                                    .equatable()
+                                    .onListRowDoubleClick {
+                                        if entry.kind == .tree {
+                                            if let active = selectedNode {
+                                                navigateToNode(active.childFolder(named: entry.name), expandTarget: true)
+                                            } else {
+                                                submitURL(urlForEntry(entry))
+                                            }
+                                        } else {
+                                            extractAndOpen(entry)
+                                        }
                                     }
-                                }
-                                .tag(entry.id)
-                                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
-                                .contentShape(Rectangle())
-                                .contextMenu {
-                                let targetURL = urlForEntry(entry)
-                                if entry.kind == .tree {
-                                    Button(L("Open Folder", "打开目录")) {
-                                        selectTreeURL(targetURL)
-                                    }
-                                } else {
-                                    Button(L("Open / Extract File…", "打开 / 提取文件…")) {
-                                        extractAndOpen(entry)
-                                    }
-                                    Button(L("Blame…", "追溯…")) {
-                                        AppContainer.shared.windowCoordinator.openBlameResult(
-                                            repoPath: repoPath ?? "",
-                                            filePath: targetURL,
-                                            revision: revision,
-                                            ignoreWhitespace: false,
-                                            hideAuthorAndDate: false
+                                    .tag(entry.id)
+                                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
+                                    .contentShape(Rectangle())
+                                    .contextMenu {
+                                        let targetURL = urlForEntry(entry)
+                                        let multiTargets = resolvedTargetURLs(clickedEntry: entry)
+                                        let childNode = (entry.kind == .tree) ? selectedNode?.childFolder(named: entry.name) : nil
+                                        remoteContextMenu(
+                                            for: targetURL,
+                                            name: entry.name,
+                                            isDirectory: entry.kind == .tree,
+                                            multiTargetURLs: multiTargets,
+                                            clickedEntry: entry,
+                                            treeNode: childNode
                                         )
                                     }
-                                }
-                                Divider()
-                                Button(L("Show Log", "显示日志")) {
-                                    AppContainer.shared.windowCoordinator.openSvnLog(repoPath: repoPath, target: targetURL)
-                                }
-                                Button(L("View Properties…", "查看属性…")) {
-                                    AppContainer.shared.windowCoordinator.presentWindow(
-                                        key: "svn-props-\(targetURL)",
-                                        title: L("Properties", "属性") + " — \(entry.name)",
-                                        size: NSSize(width: 620, height: 420),
-                                        view: SvnPropertiesWindowView(repoPath: repoPath, target: targetURL, isRemoteURL: true)
-                                    )
-                                }
-                                Divider()
-                                Button(L("Copy / Tag to…", "拷贝 / 打标签到…")) {
-                                    promptMode = .copyOrMove(sourceURL: targetURL, isMove: false)
-                                }
-                                Button(L("Move / Rename…", "移动 / 重命名…")) {
-                                    promptMode = .copyOrMove(sourceURL: targetURL, isMove: true)
-                                }
-                                Button(L("Delete…", "删除…")) {
-                                    promptMode = .delete(urls: [targetURL])
-                                }
-                                Divider()
-                                Button(L("Checkout…", "签出…")) {
-                                    AppContainer.shared.windowCoordinator.openSvnCheckout(initialURL: targetURL)
-                                }
-                                Button(L("Export…", "导出…")) {
-                                    AppContainer.shared.windowCoordinator.openSvnExport(source: targetURL, revision: revision)
-                                }
-                                Button(L("Copy URL", "拷贝 URL")) {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(targetURL, forType: .string)
+                            }
+
+                            if !externalEntries.isEmpty {
+                                Section(header: Text(L("Externals (svn:externals)", "外部引用目录 (svn:externals)"))) {
+                                    ForEach(externalEntries) { ext in
+                                        HStack(spacing: 8) {
+                                            SvnExternalFolderIcon(isExpanded: false, size: 14)
+                                            Text(ext.entry.localPath)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .lineLimit(1)
+                                            Text("→ \(ext.entry.url)" + (ext.entry.operativeRevision.isEmpty ? "" : " (r\(ext.entry.operativeRevision))"))
+                                                .font(.caption.monospaced())
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                        }
+                                        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
+                                        .contentShape(Rectangle())
+                                        .onListRowDoubleClick {
+                                            openExternalEntryInTree(ext)
+                                        }
+                                        .contextMenu {
+                                            if let resolved = ext.resolvedURL {
+                                                Button(L("Open External Folder", "打开外部引用目录")) {
+                                                    openExternalEntryInTree(ext)
+                                                }
+                                                Button(L("Switch Root to External Location", "切换根目录到外部引用地址")) {
+                                                    let rev = ext.entry.effectivePinnedRevision ?? revision
+                                                    if !rev.isEmpty {
+                                                        revision = rev
+                                                    }
+                                                    switchToRootURL(resolved)
+                                                }
+                                                Button(L("Open External in New Window", "在新窗口打开外部地址")) {
+                                                    AppContainer.shared.windowCoordinator.openSvnRepoBrowser(
+                                                        repoPath: validRepoPath,
+                                                        initialURL: resolved,
+                                                        revision: ext.entry.effectivePinnedRevision ?? effectiveRevision,
+                                                        forceNewWindow: true
+                                                    )
+                                                }
+                                                Button(L("Show External Log", "查看外部地址日志")) {
+                                                    AppContainer.shared.windowCoordinator.openSvnLog(repoPath: validRepoPath, target: resolved)
+                                                }
+                                                Button(L("Copy Resolved URL", "拷贝解析后 URL")) {
+                                                    NSPasteboard.general.clearContents()
+                                                    NSPasteboard.general.setString(resolved, forType: .string)
+                                                }
+                                                Divider()
+                                            }
+                                            Button(L("Edit svn:externals…", "编辑 svn:externals…")) {
+                                                let target = selectedNode?.remoteURL ?? currentURL
+                                                AppContainer.shared.windowCoordinator.openSvnProperties(
+                                                    repoPath: validRepoPath,
+                                                    target: target,
+                                                    isRemoteURL: true,
+                                                    onModified: {
+                                                        invalidateCache(for: target)
+                                                        reloadActiveDirectory(invalidateCache: false)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -261,13 +438,342 @@ struct SvnRepoBrowserWindowView: View {
             SvnBrowserOperationSheet(
                 mode: mode,
                 baseURL: currentURL,
-                repoPath: repoPath
+                repoPath: validRepoPath
             ) {
                 promptMode = nil
-                loadDirectory()
+                handleSheetOperationCompleted(for: mode)
             } onCancel: {
                 promptMode = nil
             }
+        }
+    }
+
+    @ViewBuilder
+    private var breadcrumbBar: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "server.rack")
+                .font(.caption)
+                .foregroundColor(.accentColor)
+            if let crumbs = selectedNode?.breadcrumbs, !crumbs.isEmpty {
+                ForEach(Array(crumbs.enumerated()), id: \.element.id) { idx, crumb in
+                    if idx > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9))
+                            .foregroundColor(.secondary)
+                    }
+                    Button {
+                        if let targetNode = SvnBrowserTreeNode.fromBreadcrumbs(Array(crumbs[0...idx])) {
+                            navigateToNode(targetNode, expandTarget: true)
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            if crumb.isExternal {
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 8.5, weight: .bold))
+                            }
+                            Text(crumb.name)
+                        }
+                        .foregroundColor(crumb.isExternal ? .green : nil)
+                    }
+                    .buttonStyle(.link)
+                }
+            } else {
+                let rootBase = effectiveRootURL
+                Button(SvnURLHelper.displayName(of: rootBase)) {
+                    submitURL(rootBase)
+                }
+                .buttonStyle(.link)
+                let relSegs = relativeBreadcrumbSegments
+                ForEach(Array(relSegs.enumerated()), id: \.offset) { idx, seg in
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary)
+                    Button(seg) {
+                        let rel = relSegs[0...idx].joined(separator: "/")
+                        let target = SvnURLHelper.appendRelativePath(rel, to: rootBase)
+                        submitURL(target)
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+            Spacer()
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+    }
+
+    @ViewBuilder
+    private var folderTreePane: some View {
+        ScrollView {
+            if let rootNode = rootTreeNode {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    SvnFolderTreeRow(
+                        node: rootNode,
+                        depth: 0,
+                        selectedNodeID: selectedNode?.id,
+                        expandedNodeIDs: expandedNodeIDs,
+                        folderCache: folderCache,
+                        externalCache: externalCache,
+                        loadingTreeKeys: loadingTreeKeys,
+                        defaultRevision: revision,
+                        childrenProvider: mergedChildNodes(for:),
+                        onRowClick: handleTreeRowClick(_:),
+                        onRowDoubleClick: handleTreeRowDoubleClick(_:),
+                        onToggleExpand: toggleExpandNode(_:)
+                    ) { treeNode in
+                        remoteContextMenu(
+                            for: treeNode.remoteURL,
+                            name: treeNode.name,
+                            isDirectory: true,
+                            multiTargetURLs: [treeNode.remoteURL],
+                            treeNode: treeNode
+                        )
+                    }
+                }
+                .padding(6)
+            }
+        }
+        .frame(minWidth: 195, idealWidth: 235, maxWidth: 340)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.35))
+    }
+
+    private var standaloneWelcomeView: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                EmptyStateBox(
+                    systemImage: "server.rack",
+                    title: L("Enter SVN Repository URL", "输入 SVN 版本库地址"),
+                    subtitle: L(
+                        "Browse remote SVN repositories, edit folder properties (svn:externals), inspect logs, or merge changes without checking out.",
+                        "输入任意 SVN 线上地址，无需本地签出即可浏览目录、编辑属性（含 externals）、查看日志并执行合并提交。"
+                    )
+                )
+                .frame(height: 150)
+
+                if !localRepoURLs.isEmpty || !recentURLs.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !localRepoURLs.isEmpty {
+                            Text(L("Monitored SVN Repositories", "本地监控的 SVN 仓库"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                            ForEach(localRepoURLs, id: \.url) { item in
+                                Button {
+                                    switchToRootURL(item.url)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "server.rack")
+                                        Text(item.name).fontWeight(.medium)
+                                        Text(item.url).font(.caption.monospaced()).foregroundColor(.secondary).lineLimit(1)
+                                        Spacer()
+                                    }
+                                }
+                                .buttonStyle(.link)
+                            }
+                        }
+                        if !recentURLs.isEmpty {
+                            Text(L("Recent URLs", "最近访问的 URL"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                                .padding(.top, 4)
+                            ForEach(recentURLs.prefix(10), id: \.self) { url in
+                                Button {
+                                    switchToRootURL(url)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "clock")
+                                        Text(url).font(.caption.monospaced()).lineLimit(1)
+                                        Spacer()
+                                    }
+                                }
+                                .buttonStyle(.link)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 520, alignment: .leading)
+                    .padding()
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+                    .cornerRadius(8)
+                }
+            }
+            .padding()
+        }
+    }
+
+    @ViewBuilder
+    private func remoteContextMenu(
+        for targetURL: String,
+        name: String,
+        isDirectory: Bool,
+        multiTargetURLs: [String],
+        clickedEntry: VcsTreeEntry? = nil,
+        treeNode: SvnBrowserTreeNode? = nil
+    ) -> some View {
+        let activeRev = treeNode?.pinnedRevision ?? effectiveRevision
+        let menuRepoRoot = treeNode?.repoRootURL ?? effectiveRepoRootForSelected
+
+        if isDirectory {
+            Button(L("Open Folder", "打开目录")) {
+                if let treeNode {
+                    navigateToNode(treeNode, expandTarget: true)
+                } else {
+                    submitURL(targetURL)
+                }
+            }
+            if treeNode?.isExternal == true {
+                Button(L("Open External in New Window", "在新窗口打开外部地址")) {
+                    AppContainer.shared.windowCoordinator.openSvnRepoBrowser(
+                        repoPath: validRepoPath,
+                        initialURL: targetURL,
+                        revision: activeRev,
+                        forceNewWindow: true
+                    )
+                }
+                if let parent = treeNode?.parentNode {
+                    Button(L("Edit Parent svn:externals…", "编辑上级 svn:externals…")) {
+                        AppContainer.shared.windowCoordinator.openSvnProperties(
+                            repoPath: validRepoPath,
+                            target: parent.remoteURL,
+                            isRemoteURL: true,
+                            onModified: {
+                                refreshTreeTarget(url: parent.remoteURL, node: parent)
+                            }
+                        )
+                    }
+                }
+            }
+        } else if let entry = clickedEntry {
+            Button(L("Open / Extract File…", "打开 / 提取文件…")) {
+                extractAndOpen(entry)
+            }
+            Button(L("Save Revision As…", "另存文件至…")) {
+                saveFileAs(entry)
+            }
+        }
+
+        Divider()
+
+        Button(L("Show Log", "显示日志")) {
+            AppContainer.shared.windowCoordinator.openSvnLog(repoPath: validRepoPath, target: targetURL)
+        }
+
+        Button(L("Merge into This Path (No Checkout)…", "合并到此路径（免签出）…")) {
+            let preSource = (markedURL != nil && SvnURLHelper.trimTrailingSlash(markedURL!) != SvnURLHelper.trimTrailingSlash(targetURL))
+                ? markedURL!
+                : ""
+            AppContainer.shared.windowCoordinator.openSvnRemoteMerge(
+                repoPath: validRepoPath,
+                initialSourceURL: preSource,
+                initialTargetURL: targetURL,
+                lockTarget: true,
+                onCommitted: { refreshTreeTarget(url: targetURL, node: treeNode) }
+            )
+        }
+
+        Button(L("Mark as Compare / Merge Source", "标记为对比 / 合并来源")) {
+            markedURL = targetURL
+        }
+
+        if multiTargetURLs.count == 2 {
+            Button(L("Compare Two Selected URLs…", "对比所选两项…")) {
+                AppContainer.shared.windowCoordinator.openSvnCompareURLs(
+                    repoPath: validRepoPath,
+                    url1: multiTargetURLs[0],
+                    rev1: activeRev,
+                    url2: multiTargetURLs[1],
+                    rev2: activeRev
+                )
+            }
+        } else if let marked = markedURL,
+                  SvnURLHelper.trimTrailingSlash(marked) != SvnURLHelper.trimTrailingSlash(targetURL) {
+            Button(String(format: L("Compare with \"%@\"…", "与「%@」对比…"), SvnURLHelper.displayName(of: marked))) {
+                AppContainer.shared.windowCoordinator.openSvnCompareURLs(
+                    repoPath: validRepoPath,
+                    url1: marked,
+                    rev1: activeRev,
+                    url2: targetURL,
+                    rev2: activeRev
+                )
+            }
+        }
+
+        Divider()
+
+        Button(L("Properties (Externals, Ignore…)…", "属性 (Externals, Ignore…)…")) {
+            AppContainer.shared.windowCoordinator.openSvnProperties(
+                repoPath: validRepoPath,
+                target: targetURL,
+                isRemoteURL: true,
+                onModified: { refreshTreeTarget(url: targetURL, node: treeNode) }
+            )
+        }
+        Button(L("SVN Info…", "SVN 信息…")) {
+            AppContainer.shared.windowCoordinator.openSvnInfo(repoPath: validRepoPath, target: targetURL, isRemoteURL: true)
+        }
+        if !isDirectory {
+            Button(L("Blame…", "追溯…")) {
+                AppContainer.shared.windowCoordinator.openBlameResult(
+                    repoPath: validRepoPath ?? "",
+                    filePath: targetURL,
+                    revision: activeRev,
+                    ignoreWhitespace: false,
+                    hideAuthorAndDate: false,
+                    vcsType: .svn
+                )
+            }
+        }
+
+        Divider()
+
+        if isDirectory {
+            Button(L("New Folder Here…", "在此新建文件夹…")) {
+                promptMode = .mkdir(parentURL: SvnURLHelper.trimTrailingSlash(targetURL))
+            }
+            Button(L("Upload File Here…", "上传文件到此目录…")) {
+                promptUploadFile(to: targetURL)
+            }
+        }
+        Button(L("Branch / Tag…", "创建分支 / 标签…")) {
+            AppContainer.shared.windowCoordinator.openSvnBranchTag(
+                repoPath: validRepoPath,
+                initialSourceURL: targetURL,
+                initialRepoRootURL: menuRepoRoot,
+                initialRevision: activeRev,
+                onCompleted: { reloadActiveDirectory() }
+            )
+        }
+        Button(L("Copy to…", "拷贝到…")) {
+            promptMode = .copyOrMove(sourceURL: targetURL, isMove: false)
+        }
+        Button(L("Move / Rename…", "移动 / 重命名…")) {
+            promptMode = .copyOrMove(sourceURL: targetURL, isMove: true)
+        }
+        Button(multiTargetURLs.count > 1
+               ? String(format: L("Delete %d Items…", "删除所选 %d 项…"), multiTargetURLs.count)
+               : L("Delete…", "删除…")) {
+            promptMode = .delete(urls: multiTargetURLs)
+        }
+        if !isDirectory {
+            Button(L("Break Lock…", "强制解锁…")) {
+                breakRemoteLock(urls: multiTargetURLs)
+            }
+        }
+
+        Divider()
+
+        Button(L("Checkout…", "签出…")) {
+            AppContainer.shared.windowCoordinator.openSvnCheckout(initialURL: targetURL)
+        }
+        Button(L("Export…", "导出…")) {
+            AppContainer.shared.windowCoordinator.openSvnExport(source: targetURL, repoPath: validRepoPath, revision: activeRev)
+        }
+        Button(multiTargetURLs.count > 1 ? L("Copy Selected URLs", "拷贝所选 URL") : L("Copy URL", "拷贝 URL")) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(multiTargetURLs.joined(separator: "\n"), forType: .string)
+        }
+        Button(L("Refresh", "刷新")) {
+            refreshTreeTarget(url: targetURL, node: treeNode)
         }
     }
 
@@ -278,72 +784,415 @@ struct SvnRepoBrowserWindowView: View {
         }
     }
 
-    private var selectedEntry: VcsTreeEntry? {
-        entries.first { $0.id == selectedEntryID }
+    private var selectedEntries: [VcsTreeEntry] {
+        entries.filter { selectedEntryIDs.contains($0.id) }
+    }
+
+    private var singleSelectedEntry: VcsTreeEntry? {
+        selectedEntries.count == 1 ? selectedEntries.first : nil
+    }
+
+    private var activeDirectoryURL: String {
+        selectedNode?.remoteURL ?? currentURL
     }
 
     private var selectedURLOrCurrent: String {
-        selectedEntry.map { urlForEntry($0) } ?? currentURL
+        if let single = singleSelectedEntry {
+            return urlForEntry(single)
+        }
+        return activeDirectoryURL
+    }
+
+    private func resolvedTargetURLs(clickedEntry: VcsTreeEntry) -> [String] {
+        if selectedEntryIDs.contains(clickedEntry.id) && selectedEntries.count > 1 {
+            return selectedEntries.map { urlForEntry($0) }
+        }
+        return [urlForEntry(clickedEntry)]
+    }
+
+    private var effectiveRevision: String {
+        if let pinned = selectedNode?.pinnedRevision, !pinned.isEmpty {
+            return pinned
+        }
+        let trimmed = revision.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "HEAD" : trimmed
+    }
+
+    private var rootTreeNode: SvnBrowserTreeNode? {
+        guard !effectiveRootURL.isEmpty else { return nil }
+        return SvnBrowserTreeNode.root(url: effectiveRootURL, repoRootURL: effectiveRootURL)
+    }
+
+    private var effectiveRepoRootForSelected: String {
+        if let nodeRoot = selectedNode?.repoRootURL, !nodeRoot.isEmpty {
+            return nodeRoot
+        }
+        let key = SvnURLHelper.canonicalKey(activeDirectoryURL)
+        if let cached = repoRootCache[key], !cached.isEmpty {
+            return cached
+        }
+        return effectiveRootURL
     }
 
     private var canNavigateUp: Bool {
-        guard !repoRootURL.isEmpty else { return currentURL.split(separator: "/").count > 2 }
-        return currentURL.count > repoRootURL.count
+        if selectedNode?.parentNode != nil {
+            return true
+        }
+        let cleanCur = SvnURLHelper.trimTrailingSlash(currentURL)
+        guard !cleanCur.isEmpty else { return false }
+        if !repoRootURL.isEmpty {
+            let cleanRoot = SvnURLHelper.trimTrailingSlash(repoRootURL)
+            if cleanCur.hasPrefix(cleanRoot) {
+                return cleanCur.count > cleanRoot.count
+            }
+        }
+        return SvnURLHelper.parentURL(of: cleanCur) != nil
     }
 
     private func navigateUp() {
-        guard let u = URL(string: currentURL) else { return }
-        let parent = u.deletingLastPathComponent().absoluteString
-        let next = parent.hasSuffix("/") && parent != "file:///" ? String(parent.dropLast()) : parent
-        selectTreeURL(next)
+        if let parent = selectedNode?.parentNode {
+            navigateToNode(parent, expandTarget: false)
+            return
+        }
+        guard let next = SvnURLHelper.parentURL(of: currentURL) else { return }
+        submitURL(next)
     }
 
     private func urlForEntry(_ entry: VcsTreeEntry) -> String {
-        let base = currentURL.hasSuffix("/") ? String(currentURL.dropLast()) : currentURL
-        return "\(base)/\(entry.name)"
+        SvnURLHelper.appendPathSegment(entry.name, to: activeDirectoryURL)
     }
 
     private var effectiveRootURL: String {
         let raw = repoRootURL.isEmpty ? currentURL : repoRootURL
-        return raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        return SvnURLHelper.trimTrailingSlash(raw)
     }
 
     private var relativeBreadcrumbSegments: [String] {
-        let root = effectiveRootURL
-        let cleanCur = currentURL.hasSuffix("/") ? String(currentURL.dropLast()) : currentURL
-        guard cleanCur.hasPrefix(root), cleanCur.count > root.count else { return [] }
-        let suffix = String(cleanCur.dropFirst(root.count))
-        return suffix.split(separator: "/").map(String.init)
-    }
-
-    private func selectTreeURL(_ url: String) {
-        let cleanTarget = url.hasSuffix("/") ? String(url.dropLast()) : url
-        let cleanCur = currentURL.hasSuffix("/") ? String(currentURL.dropLast()) : currentURL
-        if cleanTarget != cleanCur {
-            selectedEntryID = nil
-            entries = []
+        guard let rel = SvnURLHelper.relativePath(of: currentURL, under: effectiveRootURL), !rel.isEmpty else {
+            return []
         }
-        currentURL = cleanTarget
-        expandedURLs.insert(effectiveRootURL)
-        expandedURLs.insert(cleanTarget)
-        loadDirectory()
+        return rel.split(separator: "/").map(String.init)
     }
 
-    private func toggleExpandTree(_ url: String) {
-        if expandedURLs.contains(url) {
-            expandedURLs.remove(url)
+    private func mergedChildNodes(for node: SvnBrowserTreeNode) -> [SvnBrowserTreeNode] {
+        let key = node.cacheKey(defaultRevision: revision)
+        let folders = folderCache[key] ?? []
+        let externals = externalCache[key] ?? []
+
+        var result: [SvnBrowserTreeNode] = folders.map { entry in
+            node.childFolder(named: entry.name)
+        }
+
+        var seenExternalKeys: [String: Int] = [:]
+        for ext in externals {
+            guard let resolved = ext.resolvedURL, !resolved.isEmpty else { continue }
+            let cleanLocal = ext.entry.cleanedLocalPath.isEmpty
+                ? SvnURLHelper.displayName(of: resolved)
+                : ext.entry.cleanedLocalPath
+            let dedupKey = "\(cleanLocal)::\(SvnURLHelper.canonicalKey(resolved))"
+            let dupIndex = seenExternalKeys[dedupKey, default: 0]
+            seenExternalKeys[dedupKey] = dupIndex + 1
+            result.append(node.childExternal(entry: ext.entry, resolvedURL: resolved, duplicateIndex: dupIndex))
+        }
+
+        return result.sorted { a, b in
+            let cmp = a.name.localizedCaseInsensitiveCompare(b.name)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            if a.isExternal != b.isExternal {
+                return !a.isExternal
+            }
+            return a.id < b.id
+        }
+    }
+
+    private func handleTreeRowClick(_ node: SvnBrowserTreeNode) {
+        guard selectedNode?.id != node.id else { return }
+        selectedNode = node
+        selectedEntryIDs = []
+        entries = []
+        externalEntries = []
+        currentURL = node.remoteURL
+        loadDirectory(for: node, allowRootDiscovery: false)
+    }
+
+    private func handleTreeRowDoubleClick(_ node: SvnBrowserTreeNode) {
+        if selectedNode?.id != node.id {
+            handleTreeRowClick(node)
+        }
+        let key = node.cacheKey(defaultRevision: revision)
+        let isKnownLeaf = folderCache[key] != nil && externalCache[key] != nil && mergedChildNodes(for: node).isEmpty
+        guard !isKnownLeaf else { return }
+        toggleExpandNode(node)
+    }
+
+    private func toggleExpandNode(_ node: SvnBrowserTreeNode) {
+        if expandedNodeIDs.contains(node.id) {
+            expandedNodeIDs.remove(node.id)
         } else {
-            expandedURLs.insert(url)
-            if folderCache[url] == nil {
-                let rev = revision.isEmpty ? nil : revision
-                Task {
-                    if let res = try? await AppContainer.shared.runSvnInteractive(repoPath: repoPath, targetURL: url, { env, auth in
-                        try await AppContainer.shared.svnProvider.listURL(url, revision: rev, environment: env, auth: auth)
-                    }) {
-                        self.folderCache[url] = res.filter { $0.kind == .tree }.sorted {
-                            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                        }
-                    }
+            expandedNodeIDs.insert(node.id)
+            let key = node.cacheKey(defaultRevision: revision)
+            if folderCache[key] == nil || externalCache[key] == nil {
+                loadTreeChildren(for: node)
+            }
+        }
+    }
+
+    private func navigateToNode(_ node: SvnBrowserTreeNode, expandTarget: Bool = true) {
+        if selectedNode?.id != node.id || SvnURLHelper.canonicalKey(currentURL) != SvnURLHelper.canonicalKey(node.remoteURL) {
+            selectedEntryIDs = []
+            entries = []
+            externalEntries = []
+        }
+        selectedNode = node
+        currentURL = node.remoteURL
+
+        for crumb in node.breadcrumbs.dropLast() {
+            expandedNodeIDs.insert(crumb.id)
+        }
+        if expandTarget {
+            expandedNodeIDs.insert(node.id)
+        }
+
+        loadDirectory(for: node, allowRootDiscovery: false)
+    }
+
+    private func openExternalEntryInTree(_ ext: SvnExternalDisplayItem) {
+        guard let resolved = ext.resolvedURL else { return }
+        if let active = selectedNode {
+            let cleanLocal = ext.entry.cleanedLocalPath.isEmpty
+                ? SvnURLHelper.displayName(of: resolved)
+                : ext.entry.cleanedLocalPath
+            let extNode = mergedChildNodes(for: active).first(where: {
+                $0.isExternal &&
+                $0.name == cleanLocal &&
+                SvnURLHelper.canonicalKey($0.remoteURL) == SvnURLHelper.canonicalKey(resolved)
+            }) ?? active.childExternal(entry: ext.entry, resolvedURL: resolved)
+            navigateToNode(extNode, expandTarget: true)
+        } else {
+            let rev = ext.entry.effectivePinnedRevision ?? revision
+            if !rev.isEmpty {
+                revision = rev
+            }
+            switchToRootURL(resolved)
+        }
+    }
+
+    private func switchToRootURL(_ url: String) {
+        let clean = SvnURLHelper.trimTrailingSlash(url)
+        guard !clean.isEmpty else { return }
+        repoRootURL = ""
+        selectedNode = nil
+        selectedEntryIDs = []
+        entries = []
+        externalEntries = []
+        folderCache = [:]
+        externalCache = [:]
+        repoRootCache = [:]
+        let rootNode = SvnBrowserTreeNode.root(url: clean)
+        selectedNode = rootNode
+        expandedNodeIDs = [rootNode.id]
+        currentURL = clean
+        let trimmedRev = revision.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastLoadedRevision = trimmedRev.isEmpty ? "HEAD" : trimmedRev
+        loadDirectory(for: rootNode, allowRootDiscovery: true)
+    }
+
+    private func submitURL(_ rawURL: String) {
+        currentURL = SvnURLHelper.trimTrailingSlash(rawURL)
+        submitURLBar()
+    }
+
+    private func submitURLBar() {
+        let typedURL = SvnURLHelper.trimTrailingSlash(currentURL)
+        guard !typedURL.isEmpty else { return }
+        let trimmedRev = revision.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typedRev = trimmedRev.isEmpty ? "HEAD" : trimmedRev
+
+        if typedRev != lastLoadedRevision {
+            lastLoadedRevision = typedRev
+            folderCache = [:]
+            externalCache = [:]
+        }
+
+        if let active = selectedNode,
+           SvnURLHelper.canonicalKey(typedURL) == SvnURLHelper.canonicalKey(active.remoteURL) {
+            invalidateCache(for: active.remoteURL)
+            loadDirectory(for: active, allowRootDiscovery: false)
+        } else if !repoRootURL.isEmpty,
+                  SvnURLHelper.relativePath(of: typedURL, under: repoRootURL) != nil {
+            let canonical = SvnBrowserTreeNode.canonicalNode(forURL: typedURL, underRoot: repoRootURL)
+            navigateToNode(canonical, expandTarget: true)
+            loadAncestorFoldersIfNeeded(for: canonical)
+        } else {
+            switchToRootURL(typedURL)
+        }
+    }
+
+    private func reloadActiveDirectory(invalidateCache shouldInvalidate: Bool = true) {
+        if let active = selectedNode {
+            if shouldInvalidate {
+                invalidateCache(for: active.remoteURL)
+            }
+            loadDirectory(for: active, allowRootDiscovery: false)
+        } else {
+            if shouldInvalidate {
+                invalidateCache(for: currentURL)
+            }
+            submitURLBar()
+        }
+    }
+
+    private func refreshTreeTarget(url: String, node: SvnBrowserTreeNode?) {
+        let matchingExpanded = expandedNodes(matchingURL: url)
+        invalidateCache(for: url)
+        if let node, selectedNode?.id == node.id {
+            loadDirectory(for: node, allowRootDiscovery: false)
+        } else if node == nil && SvnURLHelper.canonicalKey(url) == SvnURLHelper.canonicalKey(activeDirectoryURL) {
+            reloadActiveDirectory(invalidateCache: false)
+        } else if let node {
+            loadTreeChildren(for: node, forceReload: true)
+        }
+        for expNode in matchingExpanded where expNode.id != node?.id && expNode.id != selectedNode?.id {
+            loadTreeChildren(for: expNode, forceReload: true)
+        }
+    }
+
+    private func handleSheetOperationCompleted(for mode: BrowserPromptMode) {
+        switch mode {
+        case .mkdir(let parentURL), .uploadFile(_, let parentURL):
+            refreshTreeTarget(url: parentURL, node: nil)
+            if SvnURLHelper.canonicalKey(parentURL) != SvnURLHelper.canonicalKey(activeDirectoryURL) {
+                reloadActiveDirectory(invalidateCache: true)
+            }
+        case .copyOrMove(let sourceURL, _):
+            if let srcParent = SvnURLHelper.parentURL(of: sourceURL) {
+                refreshTreeTarget(url: srcParent, node: nil)
+            }
+            reloadActiveDirectory(invalidateCache: true)
+        case .delete(let urls):
+            let parents = Set(urls.compactMap { SvnURLHelper.parentURL(of: $0) })
+            for parent in parents {
+                refreshTreeTarget(url: parent, node: nil)
+            }
+            reloadActiveDirectory(invalidateCache: true)
+        }
+    }
+
+    private func expandedNodes(matchingURL url: String) -> [SvnBrowserTreeNode] {
+        guard let root = rootTreeNode else { return [] }
+        let targetKey = SvnURLHelper.canonicalKey(url)
+        var matches: [SvnBrowserTreeNode] = []
+        var stack: [(node: SvnBrowserTreeNode, depth: Int)] = [(root, 0)]
+        while let current = stack.popLast() {
+            if SvnURLHelper.canonicalKey(current.node.remoteURL) == targetKey {
+                matches.append(current.node)
+            }
+            guard expandedNodeIDs.contains(current.node.id), current.depth < 40 else { continue }
+            for child in mergedChildNodes(for: current.node) {
+                stack.append((child, current.depth + 1))
+            }
+        }
+        return matches
+    }
+
+    private func invalidateCache(for url: String) {
+        let prefix = "\(SvnURLHelper.canonicalKey(url))@@"
+        folderCache = folderCache.filter { !$0.key.hasPrefix(prefix) }
+        externalCache = externalCache.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    private func beginTreeLoading(_ key: String) {
+        loadingTreeCounts[key, default: 0] += 1
+        loadingTreeKeys.insert(key)
+    }
+
+    private func endTreeLoading(_ key: String) {
+        let next = max(0, (loadingTreeCounts[key] ?? 1) - 1)
+        if next == 0 {
+            loadingTreeCounts.removeValue(forKey: key)
+            loadingTreeKeys.remove(key)
+        } else {
+            loadingTreeCounts[key] = next
+        }
+    }
+
+    private func parseExternals(
+        from props: [SvnPropertyEntry]?,
+        folderURL: String,
+        repoRoot: String?
+    ) -> [SvnExternalDisplayItem] {
+        guard let extVal = props?.first(where: { $0.name == "svn:externals" })?.value else {
+            return []
+        }
+        let parsed = SvnExternalsParser.parse(extVal).entries
+        return parsed.map { entry in
+            SvnExternalDisplayItem(
+                entry: entry,
+                resolvedURL: SvnURLHelper.resolveExternalURL(entry.url, folderURL: folderURL, repoRootURL: repoRoot)
+            )
+        }
+    }
+
+    private func loadTreeChildren(for node: SvnBrowserTreeNode, forceReload: Bool = false) {
+        let key = node.cacheKey(defaultRevision: revision)
+        if !forceReload && (loadingTreeKeys.contains(key) || (folderCache[key] != nil && externalCache[key] != nil)) {
+            return
+        }
+
+        let target = SvnURLHelper.trimTrailingSlash(node.remoteURL)
+        guard !target.isEmpty else { return }
+        let revRaw = node.pinnedRevision ?? revision
+        let trimmedRev = revRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rev: String? = trimmedRev.isEmpty ? nil : trimmedRev
+        let targetCanon = SvnURLHelper.canonicalKey(target)
+        let knownRoot = node.repoRootURL ?? repoRootCache[targetCanon]
+
+        beginTreeLoading(key)
+        Task {
+            defer { endTreeLoading(key) }
+            if let res = try? await AppContainer.shared.runSvnInteractive(repoPath: validRepoPath, targetURL: target) { env, auth in
+                async let listTask = AppContainer.shared.svnProvider.listURL(target, revision: rev, environment: env, auth: auth)
+                async let propsTask: [SvnPropertyEntry]? = try? await AppContainer.shared.svnProvider.listProperties(
+                    repoPath: nil,
+                    target: target,
+                    revision: rev,
+                    environment: env,
+                    auth: auth
+                )
+                async let infoTask: SvnInfoResult? = (knownRoot == nil)
+                    ? (try? await AppContainer.shared.svnProvider.info(target: target, revision: rev, environment: env, auth: auth))
+                    : nil
+                let (listed, props, info) = try await (listTask, propsTask, infoTask)
+                return (listed, props, info)
+            } {
+                var rootForExternals = knownRoot
+                if let info = res.2, !info.repositoryRoot.isEmpty {
+                    let discovered = SvnURLHelper.trimTrailingSlash(info.repositoryRoot)
+                    self.repoRootCache[targetCanon] = discovered
+                    rootForExternals = discovered
+                } else if rootForExternals == nil, !self.repoRootURL.isEmpty,
+                          SvnURLHelper.relativePath(of: target, under: self.repoRootURL) != nil {
+                    rootForExternals = SvnURLHelper.trimTrailingSlash(self.repoRootURL)
+                }
+
+                self.folderCache[key] = res.0.filter { $0.kind == .tree }.sorted {
+                    $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                }
+                self.externalCache[key] = parseExternals(from: res.1, folderURL: target, repoRoot: rootForExternals)
+            }
+        }
+    }
+
+    private func loadAncestorFoldersIfNeeded(for node: SvnBrowserTreeNode) {
+        let crumbs = node.breadcrumbs
+        guard crumbs.count > 1 else { return }
+        for idx in 0..<(crumbs.count - 1) {
+            if let ancestor = SvnBrowserTreeNode.fromBreadcrumbs(Array(crumbs[0...idx])) {
+                let key = ancestor.cacheKey(defaultRevision: revision)
+                if folderCache[key] == nil || externalCache[key] == nil {
+                    loadTreeChildren(for: ancestor)
                 }
             }
         }
@@ -351,43 +1200,150 @@ struct SvnRepoBrowserWindowView: View {
 
     private func initializeAndLoad() {
         revision = initialRevision
+        let trimmedInitRev = initialRevision.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastLoadedRevision = trimmedInitRev.isEmpty ? "HEAD" : trimmedInitRev
+        recentURLs = AppContainer.shared.recentHistoryStore.load().svnRepoURLs
+        loadLocalRepositoryURLs()
+
         if !initialURL.isEmpty {
-            currentURL = initialURL
-            expandedURLs.insert(initialURL)
-            loadDirectory()
+            let clean = SvnURLHelper.trimTrailingSlash(initialURL)
+            let initialNode = SvnBrowserTreeNode.root(url: clean)
+            currentURL = clean
+            selectedNode = initialNode
+            expandedNodeIDs = [initialNode.id]
+            loadDirectory(for: initialNode, allowRootDiscovery: true)
             return
         }
-        guard let repoPath else { return }
+        guard let validRepoPath else { return }
         Task {
-            if let info = try? await AppContainer.shared.svnProvider.info(target: repoPath, workingDirectory: repoPath) {
-                self.currentURL = info.url
-                self.repoRootURL = info.repositoryRoot
-                self.expandedURLs.insert(info.repositoryRoot)
-                self.expandedURLs.insert(info.url)
-                loadDirectory()
+            if let info = try? await AppContainer.shared.svnProvider.info(target: validRepoPath, workingDirectory: validRepoPath) {
+                let cleanURL = SvnURLHelper.trimTrailingSlash(info.url)
+                let cleanRoot = SvnURLHelper.trimTrailingSlash(info.repositoryRoot)
+                self.repoRootURL = cleanRoot
+                let canonical = SvnBrowserTreeNode.canonicalNode(
+                    forURL: cleanURL,
+                    underRoot: cleanRoot.isEmpty ? cleanURL : cleanRoot
+                )
+                self.selectedNode = canonical
+                self.currentURL = canonical.remoteURL
+                self.expandedNodeIDs = Set(canonical.breadcrumbs.map(\.id))
+                loadDirectory(for: canonical, allowRootDiscovery: false, loadAncestorsAfter: true)
             }
         }
     }
 
-    private func loadDirectory() {
-        guard !currentURL.isEmpty else { return }
+    private func loadLocalRepositoryURLs() {
+        let svnRepos = AppContainer.shared.repositoryManager.currentConfigSnapshot().repositories
+            .filter { $0.vcsType == .svn }
+        Task {
+            var list: [(String, String)] = []
+            for repo in svnRepos {
+                if let info = try? await AppContainer.shared.svnProvider.info(target: repo.path, workingDirectory: repo.path) {
+                    list.append((repo.name, info.url))
+                }
+            }
+            self.localRepoURLs = list
+        }
+    }
+
+    private func loadDirectory(
+        for node: SvnBrowserTreeNode,
+        allowRootDiscovery: Bool,
+        loadAncestorsAfter: Bool = false
+    ) {
+        let target = SvnURLHelper.trimTrailingSlash(node.remoteURL)
+        guard !target.isEmpty else { return }
         loadTask?.cancel()
         isLoading = true
-        let target = currentURL.hasSuffix("/") ? String(currentURL.dropLast()) : currentURL
-        let rev = revision.isEmpty ? nil : revision
+        let key = node.cacheKey(defaultRevision: revision)
+        beginTreeLoading(key)
+        let revRaw = node.pinnedRevision ?? revision
+        let trimmedRev = revRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rev: String? = trimmedRev.isEmpty ? nil : trimmedRev
+        let currentRoot = SvnURLHelper.trimTrailingSlash(repoRootURL)
+        let targetCanon = SvnURLHelper.canonicalKey(target)
+        let cachedNodeRoot = node.repoRootURL ?? repoRootCache[targetCanon]
+        let needsInfo = (allowRootDiscovery && (currentRoot.isEmpty || SvnURLHelper.relativePath(of: target, under: currentRoot) == nil))
+            || (!allowRootDiscovery && cachedNodeRoot == nil)
+
         loadTask = Task {
             defer {
+                endTreeLoading(key)
                 if !Task.isCancelled { isLoading = false }
             }
             do {
-                let res = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath, targetURL: target) { env, auth in
-                    try await AppContainer.shared.svnProvider.listURL(target, revision: rev, environment: env, auth: auth)
+                let res = try await AppContainer.shared.runSvnInteractive(repoPath: validRepoPath, targetURL: target) { env, auth in
+                    async let listTask = AppContainer.shared.svnProvider.listURL(target, revision: rev, environment: env, auth: auth)
+                    async let infoTask: SvnInfoResult? = needsInfo
+                        ? (try? await AppContainer.shared.svnProvider.info(target: target, revision: rev, environment: env, auth: auth))
+                        : nil
+                    async let propsTask: [SvnPropertyEntry]? = try? await AppContainer.shared.svnProvider.listProperties(
+                        repoPath: nil,
+                        target: target,
+                        revision: rev,
+                        environment: env,
+                        auth: auth
+                    )
+                    let (listed, resolvedInfo, props) = try await (listTask, infoTask, propsTask)
+                    return (listed, resolvedInfo, props)
                 }
-                let activeTarget = currentURL.hasSuffix("/") ? String(currentURL.dropLast()) : currentURL
-                guard !Task.isCancelled, activeTarget == target else { return }
-                let sorted = sortTreeEntries(res)
+
+                let isStillActive = allowRootDiscovery
+                    ? (SvnURLHelper.canonicalKey(currentURL) == targetCanon)
+                    : (selectedNode?.id == node.id)
+                guard !Task.isCancelled, isStillActive else { return }
+
+                var resolvedNode = node
+                var rootForExternals = cachedNodeRoot
+                var shouldLoadAncestors = loadAncestorsAfter
+
+                if allowRootDiscovery {
+                    if let resolvedInfo = res.1, !resolvedInfo.repositoryRoot.isEmpty {
+                        let nextRoot = SvnURLHelper.trimTrailingSlash(resolvedInfo.repositoryRoot)
+                        if SvnURLHelper.canonicalKey(self.repoRootURL) != SvnURLHelper.canonicalKey(nextRoot) {
+                            self.repoRootURL = nextRoot
+                            self.folderCache = [:]
+                            self.externalCache = [:]
+                            self.repoRootCache = [:]
+                        }
+                        let canonical = SvnBrowserTreeNode.canonicalNode(forURL: target, underRoot: nextRoot)
+                        self.selectedNode = canonical
+                        self.expandedNodeIDs.formUnion(canonical.breadcrumbs.map(\.id))
+                        resolvedNode = canonical
+                        rootForExternals = nextRoot
+                        shouldLoadAncestors = true
+                    } else if self.selectedNode == nil {
+                        let fallback = SvnBrowserTreeNode.root(url: target)
+                        self.selectedNode = fallback
+                        self.expandedNodeIDs.insert(fallback.id)
+                        resolvedNode = fallback
+                    }
+                } else if let resolvedInfo = res.1, !resolvedInfo.repositoryRoot.isEmpty {
+                    let discovered = SvnURLHelper.trimTrailingSlash(resolvedInfo.repositoryRoot)
+                    self.repoRootCache[targetCanon] = discovered
+                    rootForExternals = discovered
+                }
+
+                if rootForExternals == nil, !self.repoRootURL.isEmpty,
+                   SvnURLHelper.relativePath(of: target, under: self.repoRootURL) != nil {
+                    rootForExternals = SvnURLHelper.trimTrailingSlash(self.repoRootURL)
+                }
+
+                AppContainer.shared.recentHistoryStore.recordSvnRepoURL(target)
+                self.recentURLs = AppContainer.shared.recentHistoryStore.load().svnRepoURLs
+
+                let sorted = sortTreeEntries(res.0)
+                let resolvedKey = resolvedNode.cacheKey(defaultRevision: revision)
                 self.entries = sorted
-                self.folderCache[target] = sorted.filter { $0.kind == .tree }
+                self.folderCache[resolvedKey] = sorted.filter { $0.kind == .tree }
+
+                let exts = parseExternals(from: res.2, folderURL: target, repoRoot: rootForExternals)
+                self.externalEntries = exts
+                self.externalCache[resolvedKey] = exts
+
+                if shouldLoadAncestors {
+                    loadAncestorFoldersIfNeeded(for: resolvedNode)
+                }
             } catch {
                 if !Task.isCancelled {
                     AlertHelper.showError(error)
@@ -398,11 +1354,74 @@ struct SvnRepoBrowserWindowView: View {
 
     private func extractAndOpen(_ entry: VcsTreeEntry) {
         let remoteURL = urlForEntry(entry)
+        let rev = effectiveRevision
         Task {
             let temp = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString.prefix(6))-\(entry.name)")
             do {
-                try await AppContainer.shared.svnProvider.extractFile(repoPath: repoPath ?? "", path: remoteURL, revision: revision, to: temp.path)
+                try await AppContainer.shared.runSvnInteractive(repoPath: validRepoPath, targetURL: remoteURL) { env, auth in
+                    try await AppContainer.shared.svnProvider.extractFile(
+                        repoPath: validRepoPath ?? "",
+                        path: remoteURL,
+                        revision: rev,
+                        to: temp.path,
+                        environment: env,
+                        auth: auth
+                    )
+                }
                 NSWorkspace.shared.open(temp)
+            } catch {
+                AlertHelper.showError(error)
+            }
+        }
+    }
+
+    private func saveFileAs(_ entry: VcsTreeEntry) {
+        let remoteURL = urlForEntry(entry)
+        let rev = effectiveRevision
+        guard let dest = AlertHelper.saveFile(title: L("Save File As", "保存文件至"), defaultName: entry.name) else { return }
+        Task {
+            do {
+                try await AppContainer.shared.runSvnInteractive(repoPath: validRepoPath, targetURL: remoteURL) { env, auth in
+                    try await AppContainer.shared.svnProvider.extractFile(
+                        repoPath: validRepoPath ?? "",
+                        path: remoteURL,
+                        revision: rev,
+                        to: dest.path,
+                        environment: env,
+                        auth: auth
+                    )
+                }
+            } catch {
+                AlertHelper.showError(error)
+            }
+        }
+    }
+
+    private func promptUploadFile(to destinationDirURL: String) {
+        guard !destinationDirURL.isEmpty,
+              let fileURL = AlertHelper.pickFile(title: L("Select File to Upload to SVN", "选择要上传到 SVN 的文件")) else {
+            return
+        }
+        promptMode = .uploadFile(localFile: fileURL, destinationDirURL: destinationDirURL)
+    }
+
+    private func breakRemoteLock(urls: [String]) {
+        guard !urls.isEmpty else { return }
+        guard AlertHelper.confirm(
+            title: L("Break Lock", "强制解锁"),
+            message: String(format: L("Forcefully break server lock on %d item(s)?", "确定强制解除服务器上的 %d 个锁吗？"), urls.count)
+        ) else { return }
+        Task {
+            do {
+                _ = try await AppContainer.shared.runSvnInteractive(repoPath: validRepoPath, targetURL: urls.first) { env, auth in
+                    try await AppContainer.shared.svnProvider.remoteUnlock(
+                        urls: urls,
+                        force: true,
+                        environment: env,
+                        auth: auth
+                    )
+                }
+                reloadActiveDirectory()
             } catch {
                 AlertHelper.showError(error)
             }
@@ -433,72 +1452,181 @@ private struct SvnRepoBrowserRowView: View, Equatable {
     }
 }
 
-private struct SvnFolderTreeRow: View {
-    let folderURL: String
-    let name: String
-    let depth: Int
-    let currentURL: String
-    @Binding var expandedURLs: Set<String>
-    let folderCache: [String: [VcsTreeEntry]]
-    let onSelect: (String) -> Void
-    let onToggleExpand: (String) -> Void
+private struct SvnExternalFolderIcon: View {
+    let isExpanded: Bool
+    var size: CGFloat = 12
 
     var body: some View {
-        let cleanCur = currentURL.hasSuffix("/") ? String(currentURL.dropLast()) : currentURL
-        let cleanSelf = folderURL.hasSuffix("/") ? String(folderURL.dropLast()) : folderURL
-        let isSelected = cleanCur == cleanSelf
-        let isExpanded = expandedURLs.contains(cleanSelf) || expandedURLs.contains(folderURL)
-        let children = folderCache[cleanSelf] ?? []
+        ZStack(alignment: .bottomTrailing) {
+            Image(systemName: isExpanded ? "folder.fill" : "folder")
+                .font(.system(size: size))
+                .foregroundColor(.green)
+
+            Image(systemName: "arrow.up.right")
+                .font(.system(size: max(5.5, size * 0.45), weight: .bold))
+                .foregroundColor(.white)
+                .padding(1.5)
+                .background(
+                    Circle()
+                        .fill(Color.green)
+                        .overlay(
+                            Circle()
+                                .stroke(Color(nsColor: .controlBackgroundColor), lineWidth: 1)
+                        )
+                )
+                .offset(x: 2, y: 2)
+        }
+        .frame(width: size + 4, height: size + 2)
+    }
+}
+
+private struct SvnFolderTreeRow<MenuContent: View>: View {
+    let node: SvnBrowserTreeNode
+    let depth: Int
+    let selectedNodeID: String?
+    let expandedNodeIDs: Set<String>
+    let folderCache: [String: [VcsTreeEntry]]
+    let externalCache: [String: [SvnExternalDisplayItem]]
+    let loadingTreeKeys: Set<String>
+    let defaultRevision: String
+    let childrenProvider: (SvnBrowserTreeNode) -> [SvnBrowserTreeNode]
+    let onRowClick: (SvnBrowserTreeNode) -> Void
+    let onRowDoubleClick: (SvnBrowserTreeNode) -> Void
+    let onToggleExpand: (SvnBrowserTreeNode) -> Void
+    @ViewBuilder let contextMenuBuilder: (_ node: SvnBrowserTreeNode) -> MenuContent
+
+    var body: some View {
+        let isSelected = selectedNodeID == node.id
+        let isExpanded = expandedNodeIDs.contains(node.id)
+        let key = node.cacheKey(defaultRevision: defaultRevision)
+        let isLoading = loadingTreeKeys.contains(key)
+        let hasCachedChildren = folderCache[key] != nil && externalCache[key] != nil
+        let children = childrenProvider(node)
+        let isKnownLeaf = hasCachedChildren && children.isEmpty
 
         VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 4) {
-                Button {
-                    onToggleExpand(cleanSelf)
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .frame(width: 14, height: 14)
+            HStack(spacing: 0) {
+                Color.clear
+                    .frame(width: CGFloat(depth) * 14 + 4, height: 22)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onRowClick(node)
+                    }
+                    .onListRowDoubleClick {
+                        onRowDoubleClick(node)
+                    }
+
+                Group {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.55)
+                            .frame(width: 16, height: 22)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onRowClick(node)
+                            }
+                            .onListRowDoubleClick {
+                                onRowDoubleClick(node)
+                            }
+                    } else if isKnownLeaf {
+                        Color.clear
+                            .frame(width: 16, height: 22)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onRowClick(node)
+                            }
+                            .onListRowDoubleClick {
+                                onRowDoubleClick(node)
+                            }
+                    } else {
+                        Button {
+                            onToggleExpand(node)
+                        } label: {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.secondary)
+                                .frame(width: 16, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
 
-                Image(systemName: isExpanded ? "folder.fill" : "folder")
-                    .font(.system(size: 12))
-                    .foregroundColor(.accentColor)
+                HStack(spacing: 4) {
+                    if node.isExternal {
+                        SvnExternalFolderIcon(isExpanded: isExpanded, size: 12)
+                    } else {
+                        Image(systemName: isExpanded ? "folder.fill" : "folder")
+                            .font(.system(size: 12))
+                            .foregroundColor(.accentColor)
+                            .frame(width: 16, height: 14)
+                    }
 
-                Text(name)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 0)
+                    Text(node.name)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if node.isExternal, let pinned = node.pinnedRevision, !pinned.isEmpty {
+                        let revTag = (pinned.hasPrefix("r") || pinned.hasPrefix("R")) ? pinned : "r\(pinned)"
+                        Text("@\(revTag)")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 2)
+                .padding(.trailing, 6)
+                .frame(minHeight: 22)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onRowClick(node)
+                }
+                .onListRowDoubleClick {
+                    onRowDoubleClick(node)
+                }
             }
-            .padding(.leading, CGFloat(depth) * 14 + 4)
-            .padding(.trailing, 6)
-            .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: 5)
                     .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
             )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onSelect(cleanSelf)
+            .help(tooltipText)
+            .contextMenu {
+                contextMenuBuilder(node)
             }
 
-            if isExpanded {
+            if isExpanded && depth < 40 {
                 ForEach(children) { child in
                     SvnFolderTreeRow(
-                        folderURL: "\(cleanSelf)/\(child.name)",
-                        name: child.name,
+                        node: child,
                         depth: depth + 1,
-                        currentURL: currentURL,
-                        expandedURLs: $expandedURLs,
+                        selectedNodeID: selectedNodeID,
+                        expandedNodeIDs: expandedNodeIDs,
                         folderCache: folderCache,
-                        onSelect: onSelect,
-                        onToggleExpand: onToggleExpand
+                        externalCache: externalCache,
+                        loadingTreeKeys: loadingTreeKeys,
+                        defaultRevision: defaultRevision,
+                        childrenProvider: childrenProvider,
+                        onRowClick: onRowClick,
+                        onRowDoubleClick: onRowDoubleClick,
+                        onToggleExpand: onToggleExpand,
+                        contextMenuBuilder: contextMenuBuilder
                     )
                 }
             }
         }
+    }
+
+    private var tooltipText: String {
+        guard node.isExternal else { return node.remoteURL }
+        if let pinned = node.pinnedRevision, !pinned.isEmpty {
+            let revTag = (pinned.hasPrefix("r") || pinned.hasPrefix("R")) ? pinned : "r\(pinned)"
+            return "\(L("External", "外部引用")) → \(node.remoteURL) (\(revTag))"
+        }
+        return "\(L("External", "外部引用")) → \(node.remoteURL)"
     }
 }
 
@@ -516,27 +1644,43 @@ private struct SvnBrowserOperationSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(titleText).font(.headline)
-            if case .delete(let urls) = mode {
-                Text(urls.joined(separator: "\n"))
+            switch mode {
+            case .delete(let urls):
+                ScrollView {
+                    Text(urls.joined(separator: "\n"))
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 110)
+            case .uploadFile(let localFile, _):
+                Text(L("Local file:", "本地文件：") + " \(localFile.path)")
                     .font(.caption.monospaced())
                     .foregroundColor(.secondary)
-            } else {
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                TextField(fieldLabel, text: $inputValue)
+                    .textFieldStyle(.roundedBorder)
+            default:
                 TextField(fieldLabel, text: $inputValue)
                     .textFieldStyle(.roundedBorder)
             }
+
             TextField(L("Commit Message:", "提交信息："), text: $message)
                 .textFieldStyle(.roundedBorder)
 
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消"), action: onCancel)
+                    .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Execute", "确定")) { execute() }
                     .buttonStyle(.borderedProminent)
                     .disabled(isBusy)
+                    .keyboardShortcut(.return, modifiers: .command)
             }
         }
         .padding()
-        .frame(width: 480)
+        .frame(width: 500)
         .onAppear {
             switch mode {
             case .mkdir:
@@ -545,8 +1689,11 @@ private struct SvnBrowserOperationSheet: View {
             case .copyOrMove(let src, let isMove):
                 inputValue = src
                 message = isMove ? "Move item" : "Copy item"
-            case .delete:
-                message = "Delete item"
+            case .delete(let urls):
+                message = urls.count == 1 ? "Delete \(SvnURLHelper.displayName(of: urls[0]))" : "Delete \(urls.count) items"
+            case .uploadFile(let file, let destDir):
+                inputValue = SvnURLHelper.appendPathSegment(file.lastPathComponent, to: destDir)
+                message = "Upload \(file.lastPathComponent)"
             }
         }
     }
@@ -556,6 +1703,7 @@ private struct SvnBrowserOperationSheet: View {
         case .mkdir: return L("Create Remote Folder", "新建远端目录")
         case .copyOrMove(_, let isMove): return isMove ? L("Remote Move / Rename", "远端移动 / 重命名") : L("Remote Copy", "远端拷贝")
         case .delete: return L("Delete Remote Item(s)", "删除远端项")
+        case .uploadFile: return L("Upload File to SVN", "上传文件到远端仓库")
         }
     }
 
@@ -564,17 +1712,30 @@ private struct SvnBrowserOperationSheet: View {
         return L("Destination URL:", "目标 URL：")
     }
 
+    private var interactionTargetURL: String {
+        switch mode {
+        case .mkdir(let parentURL):
+            return parentURL
+        case .copyOrMove(let src, _):
+            return src
+        case .delete(let urls):
+            return urls.first ?? baseURL
+        case .uploadFile(_, let dir):
+            return dir
+        }
+    }
+
     private func execute() {
         isBusy = true
         Task {
             defer { isBusy = false }
             do {
-                _ = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath, targetURL: baseURL) { env, auth in
+                _ = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath, targetURL: interactionTargetURL) { env, auth in
                     switch mode {
-                    case .mkdir:
-                        let cleanBase = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+                    case .mkdir(let parentURL):
+                        let destURL = SvnURLHelper.appendPathSegment(inputValue, to: parentURL)
                         return try await AppContainer.shared.svnProvider.remoteMakeDirectory(
-                            url: "\(cleanBase)/\(inputValue)",
+                            url: destURL,
                             message: message,
                             environment: env,
                             auth: auth
@@ -595,6 +1756,14 @@ private struct SvnBrowserOperationSheet: View {
                             environment: env,
                             auth: auth
                         )
+                    case .uploadFile(let localFile, _):
+                        return try await AppContainer.shared.svnProvider.remoteUploadFile(
+                            localFilePath: localFile.path,
+                            destinationURL: inputValue,
+                            message: message,
+                            environment: env,
+                            auth: auth
+                        )
                     }
                 }
                 onDone()
@@ -608,7 +1777,12 @@ private struct SvnBrowserOperationSheet: View {
 // MARK: - SVN Branch / Tag
 
 struct SvnBranchTagWindowView: View {
-    let repoPath: String
+    let repoPath: String?
+    var initialSourceURL: String? = nil
+    var initialRepoRootURL: String? = nil
+    var initialRevision: String = "HEAD"
+    var windowKey: String? = nil
+    var onCompleted: (() -> Void)? = nil
 
     @State private var currentURL: String = ""
     @State private var repoRootURL: String = ""
@@ -618,16 +1792,28 @@ struct SvnBranchTagWindowView: View {
     @State private var message: String = ""
     @State private var switchAfterCopy: Bool = false
 
+    private var validRepoPath: String? {
+        guard let repoPath else { return nil }
+        let trimmed = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !SvnURLHelper.isRemoteURL(trimmed) else { return nil }
+        return trimmed
+    }
+
+    private var effectiveWindowKey: String {
+        windowKey ?? "svn-branch-\(initialSourceURL ?? validRepoPath ?? "")"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Form {
                 Section(header: Text(L("Source", "拷贝源"))) {
-                    Text(currentURL)
-                        .font(.caption.monospaced())
-                        .foregroundColor(.secondary)
+                    TextField(L("Source URL:", "源 URL："), text: $currentURL)
+                        .textFieldStyle(.roundedBorder)
                     Picker(L("Copy From:", "来源："), selection: $sourceMode) {
                         Text(L("HEAD revision in repository", "版本库最新修订 (HEAD)")).tag(0)
-                        Text(L("Working copy", "当前工作副本")).tag(1)
+                        if validRepoPath != nil && initialSourceURL == nil {
+                            Text(L("Working copy", "当前工作副本")).tag(1)
+                        }
                         Text(L("Specific revision", "指定修订号")).tag(2)
                     }
                     if sourceMode == 2 {
@@ -650,7 +1836,9 @@ struct SvnBranchTagWindowView: View {
                 Section(header: Text(L("Commit Message & Options", "提交信息与选项"))) {
                     TextField(L("Log message:", "提交备注："), text: $message)
                         .textFieldStyle(.roundedBorder)
-                    Toggle(L("Switch working copy to new branch / tag", "创建后切换工作副本到新分支 / 标签"), isOn: $switchAfterCopy)
+                    if validRepoPath != nil && initialSourceURL == nil {
+                        Toggle(L("Switch working copy to new branch / tag", "创建后切换工作副本到新分支 / 标签"), isOn: $switchAfterCopy)
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -659,24 +1847,26 @@ struct SvnBranchTagWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-branch-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: effectiveWindowKey)
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Create Branch / Tag", "创建分支 / 标签")) {
-                    let src = sourceMode == 1 ? repoPath : currentURL
+                    let src = (sourceMode == 1 && validRepoPath != nil) ? validRepoPath! : currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
                     let rev = sourceMode == 2 ? specificRevision : (sourceMode == 0 ? "HEAD" : nil)
                     let dest = destinationURL.trimmingCharacters(in: .whitespacesAndNewlines)
                     let msg = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Branch/Tag" : message
-                    let doSwitch = switchAfterCopy
+                    let doSwitch = switchAfterCopy && validRepoPath != nil
+                    let localRepo = validRepoPath
+                    let completion = onCompleted
 
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-branch-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: effectiveWindowKey)
                     AppContainer.shared.windowCoordinator.runTaskWithProgress(
                         title: L("SVN Branch / Tag", "SVN 分支 / 标签"),
-                        repoPath: repoPath
+                        repoPath: localRepo
                     ) { onLine in
-                        try await AppContainer.shared.runSvnInteractive(repoPath: repoPath, targetURL: dest) { env, auth in
-                            let res = try await AppContainer.shared.svnProvider.branchOrTag(
-                                repoPath: repoPath,
+                        let res = try await AppContainer.shared.runSvnInteractive(repoPath: localRepo, targetURL: dest) { env, auth in
+                            let copyRes = try await AppContainer.shared.svnProvider.branchOrTag(
+                                repoPath: localRepo,
                                 source: src,
                                 destinationURL: dest,
                                 revision: rev,
@@ -686,33 +1876,68 @@ struct SvnBranchTagWindowView: View {
                                 auth: auth,
                                 onOutputLine: { line, _ in onLine(line) }
                             )
-                            if doSwitch {
+                            if doSwitch, let localRepo {
                                 _ = try await AppContainer.shared.svnProvider.switchBranch(
-                                    repoPath: repoPath,
+                                    repoPath: localRepo,
                                     url: dest,
                                     environment: env,
                                     auth: auth,
                                     onOutputLine: { line, _ in onLine(line) }
                                 )
                             }
-                            return res
+                            return copyRes
                         }
+                        if let completion {
+                            await MainActor.run { completion() }
+                        }
+                        return res
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(destinationURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(destinationURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || currentURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .keyboardShortcut(.return, modifiers: .command)
             }
             .padding()
         }
         .onAppear {
+            if let initialSourceURL, !initialSourceURL.isEmpty {
+                currentURL = initialSourceURL
+                if !initialRevision.isEmpty && initialRevision.uppercased() != "HEAD" {
+                    sourceMode = 2
+                    specificRevision = initialRevision
+                }
+            }
+            if let initialRepoRootURL, !initialRepoRootURL.isEmpty {
+                repoRootURL = initialRepoRootURL
+                if destinationURL.isEmpty {
+                    let cleanRoot = SvnURLHelper.trimTrailingSlash(initialRepoRootURL)
+                    destinationURL = "\(cleanRoot)/branches/"
+                }
+            }
             Task {
-                if let info = try? await AppContainer.shared.svnProvider.info(target: repoPath, workingDirectory: repoPath) {
-                    self.currentURL = info.url
-                    self.repoRootURL = info.repositoryRoot
-                    if destinationURL.isEmpty {
-                        let cleanRoot = info.repositoryRoot.hasSuffix("/") ? String(info.repositoryRoot.dropLast()) : info.repositoryRoot
-                        destinationURL = "\(cleanRoot)/branches/"
+                let targetToQuery = !currentURL.isEmpty ? currentURL : (validRepoPath ?? "")
+                guard !targetToQuery.isEmpty else { return }
+                let isRemote = SvnURLHelper.isRemoteURL(targetToQuery)
+                if let info = try? await AppContainer.shared.runSvnInteractive(
+                    repoPath: validRepoPath,
+                    targetURL: isRemote ? targetToQuery : nil
+                ) { env, auth in
+                    try await AppContainer.shared.svnProvider.info(
+                        target: targetToQuery,
+                        workingDirectory: isRemote ? nil : validRepoPath,
+                        environment: env,
+                        auth: auth
+                    )
+                } {
+                    if self.currentURL.isEmpty {
+                        self.currentURL = info.url
+                    }
+                    if self.repoRootURL.isEmpty {
+                        self.repoRootURL = info.repositoryRoot
+                    }
+                    if self.destinationURL.isEmpty && !info.repositoryRoot.isEmpty {
+                        let cleanRoot = SvnURLHelper.trimTrailingSlash(info.repositoryRoot)
+                        self.destinationURL = "\(cleanRoot)/branches/"
                     }
                 }
             }
@@ -720,9 +1945,14 @@ struct SvnBranchTagWindowView: View {
     }
 
     private func setQuickPrefix(_ sub: String) {
-        let cleanRoot = repoRootURL.hasSuffix("/") ? String(repoRootURL.dropLast()) : repoRootURL
+        let cleanRoot = SvnURLHelper.trimTrailingSlash(repoRootURL)
         guard !cleanRoot.isEmpty else { return }
-        destinationURL = "\(cleanRoot)/\(sub)/"
+        let srcName = SvnURLHelper.displayName(of: currentURL)
+        if srcName.isEmpty || srcName == SvnURLHelper.displayName(of: cleanRoot) {
+            destinationURL = "\(cleanRoot)/\(sub)/"
+        } else {
+            destinationURL = "\(cleanRoot)/\(sub)/\(srcName)"
+        }
     }
 }
 
@@ -1022,192 +2252,6 @@ struct SvnLockUnlockWindowView: View {
     }
 }
 
-// MARK: - SVN Properties
-
-struct SvnPropertiesWindowView: View {
-    let repoPath: String?
-    let target: String
-    var isRemoteURL: Bool = false
-
-    @State private var properties: [SvnPropertyEntry] = []
-    @State private var selectedName: String?
-    @State private var editName: String = "svn:ignore"
-    @State private var editValue: String = ""
-    @State private var recursive: Bool = false
-    @State private var isLoading: Bool = false
-    @State private var detailUpdateTask: Task<Void, Never>?
-
-    private let presetNames = [
-        "svn:ignore",
-        "svn:externals",
-        "svn:needs-lock",
-        "svn:eol-style",
-        "svn:executable",
-        "svn:mime-type",
-        "svn:keywords"
-    ]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(target)
-                    .font(.caption.monospaced())
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                Button(L("Refresh", "刷新")) { refresh() }
-            }
-            .padding(10)
-
-            Divider()
-
-            HSplitView {
-                List(properties, selection: $selectedName) { prop in
-                    SvnPropertyRowView(prop: prop)
-                        .equatable()
-                        .tag(prop.name)
-                }
-                .onChange(of: selectedName) { name in
-                    schedulePropertyEditorUpdate(for: name)
-                }
-                .frame(minWidth: 200)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        TextField(L("Property name:", "属性名称："), text: $editName)
-                            .textFieldStyle(.roundedBorder)
-                        Menu(L("Presets", "常用预设")) {
-                            ForEach(presetNames, id: \.self) { preset in
-                                Button(preset) {
-                                    editName = preset
-                                    if preset == "svn:needs-lock" || preset == "svn:executable" {
-                                        editValue = "*"
-                                    } else if preset == "svn:eol-style" {
-                                        editValue = "native"
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    TextEditor(text: $editValue)
-                        .font(.system(.body, design: .monospaced))
-                        .border(Color.secondary.opacity(0.25))
-
-                    HStack {
-                        if !isRemoteURL {
-                            Toggle(L("Apply recursively (-R)", "递归应用到子目录 (-R)"), isOn: $recursive)
-                        }
-                        Spacer()
-                        if !isRemoteURL {
-                            Button(L("Delete", "删除")) { deleteProperty() }
-                                .disabled(editName.trimmingCharacters(in: .whitespaces).isEmpty)
-                            Button(L("Save Property", "保存属性")) { saveProperty() }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(editName.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
-                    }
-                }
-                .padding(10)
-            }
-        }
-        .onAppear(perform: refresh)
-        .onDisappear {
-            detailUpdateTask?.cancel()
-            detailUpdateTask = nil
-        }
-    }
-
-    private func schedulePropertyEditorUpdate(for name: String?) {
-        detailUpdateTask?.cancel()
-        guard let name, let found = properties.first(where: { $0.name == name }) else {
-            detailUpdateTask = nil
-            return
-        }
-        detailUpdateTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 25_000_000)
-            guard !Task.isCancelled else { return }
-            editName = found.name
-            editValue = found.value
-            detailUpdateTask = nil
-        }
-    }
-
-    private func refresh() {
-        isLoading = true
-        Task {
-            defer { isLoading = false }
-            do {
-                let list = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath, targetURL: isRemoteURL ? target : nil) { env, auth in
-                    try await AppContainer.shared.svnProvider.listProperties(
-                        repoPath: repoPath,
-                        target: target,
-                        environment: env,
-                        auth: auth
-                    )
-                }
-                self.properties = list
-            } catch {
-                AlertHelper.showError(error)
-            }
-        }
-    }
-
-    private func saveProperty() {
-        guard let repoPath else { return }
-        let propName = editName.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            do {
-                _ = try await AppContainer.shared.svnProvider.setProperty(
-                    repoPath: repoPath,
-                    target: target,
-                    name: propName,
-                    value: editValue,
-                    recursive: recursive
-                )
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                refresh()
-            } catch {
-                AlertHelper.showError(error)
-            }
-        }
-    }
-
-    private func deleteProperty() {
-        guard let repoPath else { return }
-        let propName = editName.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            do {
-                _ = try await AppContainer.shared.svnProvider.deleteProperty(
-                    repoPath: repoPath,
-                    target: target,
-                    name: propName,
-                    recursive: recursive
-                )
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                refresh()
-            } catch {
-                AlertHelper.showError(error)
-            }
-        }
-    }
-}
-
-private struct SvnPropertyRowView: View, Equatable {
-    let prop: SvnPropertyEntry
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(prop.name).font(.headline)
-            Text(prop.value.replacingOccurrences(of: "\n", with: " "))
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-        }
-    }
-}
-
 // MARK: - SVN Relocate & Import & Blame & Compare & Patches
 
 struct SvnRelocateWindowView: View {
@@ -1409,35 +2453,85 @@ struct SvnBlameDialogView: View {
 }
 
 struct SvnCompareRevisionsWindowView: View {
-    let repoPath: String
-    var initialRev1: String = "PREV"
+    let repoPath: String?
+    var initialRev1: String = "1"
     var initialRev2: String = "HEAD"
+    var initialURL1: String? = nil
+    var initialURL2: String? = nil
 
+    @State private var url1: String
+    @State private var url2: String
     @State private var rev1: String
     @State private var rev2: String
+    @State private var isUrl1File: Bool = false
     @State private var changedPaths: [VcsChangedPath] = []
     @State private var selectedID: String?
     @State private var isLoading: Bool = false
 
-    init(repoPath: String, initialRev1: String = "1", initialRev2: String = "HEAD") {
+    init(
+        repoPath: String?,
+        initialRev1: String = "1",
+        initialRev2: String = "HEAD",
+        url1: String? = nil,
+        url2: String? = nil
+    ) {
         self.repoPath = repoPath
+        self.initialRev1 = initialRev1
+        self.initialRev2 = initialRev2
+        self.initialURL1 = url1
+        self.initialURL2 = url2
+        _url1 = State(initialValue: url1 ?? "")
+        _url2 = State(initialValue: url2 ?? url1 ?? "")
         _rev1 = State(initialValue: initialRev1)
         _rev2 = State(initialValue: initialRev2)
     }
 
+    private var validRepoPath: String? {
+        guard let repoPath else { return nil }
+        let trimmed = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !SvnURLHelper.isRemoteURL(trimmed) else { return nil }
+        return trimmed
+    }
+
+    private var isRemoteURLCompare: Bool {
+        !url1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !url2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                TextField(L("From Revision:", "起始版本："), text: $rev1)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 140)
-                Text("↔")
-                TextField(L("To Revision:", "目标版本："), text: $rev2)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 140)
-                Button(L("Compare", "开始对比")) { compare() }
-                    .buttonStyle(.borderedProminent)
-                Spacer()
+            VStack(spacing: 8) {
+                if initialURL1 != nil || isRemoteURLCompare {
+                    HStack(spacing: 8) {
+                        TextField(L("URL 1:", "源 URL 1："), text: $url1)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("HEAD", text: $rev1)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 84)
+                    }
+                    HStack(spacing: 8) {
+                        TextField(L("URL 2:", "目标 URL 2："), text: $url2)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("HEAD", text: $rev2)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 84)
+                        Button(L("Compare", "开始对比")) { compare() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        TextField(L("From Revision:", "起始版本："), text: $rev1)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 140)
+                        Text("↔")
+                        TextField(L("To Revision:", "目标版本："), text: $rev2)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 140)
+                        Button(L("Compare", "开始对比")) { compare() }
+                            .buttonStyle(.borderedProminent)
+                        Spacer()
+                    }
+                }
             }
             .padding(10)
 
@@ -1458,7 +2552,9 @@ struct SvnCompareRevisionsWindowView: View {
                 EmptyStateBox(
                     systemImage: "arrow.left.arrow.right.square",
                     title: L("No Differences", "没有差异文件"),
-                    subtitle: L("Enter two SVN revision numbers (e.g. 10 and 25) and click Compare.", "输入两个 SVN 版本号（如 10 和 25）并点击「开始对比」。")
+                    subtitle: isRemoteURLCompare
+                        ? L("No changes detected between the two remote URLs/revisions.", "两个远端路径/版本之间没有差异。")
+                        : L("Enter two SVN revision numbers (e.g. 10 and 25) and click Compare.", "输入两个 SVN 版本号（如 10 和 25）并点击「开始对比」。")
                 )
             } else {
                 List(changedPaths, selection: $selectedID) { ch in
@@ -1474,7 +2570,7 @@ struct SvnCompareRevisionsWindowView: View {
             }
         }
         .onAppear {
-            if !rev1.isEmpty && !rev2.isEmpty && rev1 != "1" {
+            if isRemoteURLCompare || (!rev1.isEmpty && !rev2.isEmpty && rev1 != "1") {
                 compare()
             }
         }
@@ -1482,13 +2578,52 @@ struct SvnCompareRevisionsWindowView: View {
 
     private func compare() {
         isLoading = true
+        let remoteCompare = isRemoteURLCompare
+        let u1 = SvnURLHelper.trimTrailingSlash(url1)
+        let u2 = SvnURLHelper.trimTrailingSlash(url2)
+        let r1 = rev1.trimmingCharacters(in: .whitespacesAndNewlines)
+        let r2 = rev2.trimmingCharacters(in: .whitespacesAndNewlines)
+
         Task {
             defer { isLoading = false }
             do {
-                let res = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { _, _ in
-                    try await AppContainer.shared.svnProvider.diffRevisions(repoPath: repoPath, rev1: rev1, rev2: rev2)
+                if remoteCompare {
+                    let (summary, info1) = try await AppContainer.shared.runSvnInteractive(
+                        repoPath: validRepoPath,
+                        targetURL: u1
+                    ) { env, auth in
+                        async let diffTask = AppContainer.shared.svnProvider.diffSummarizeURLs(
+                            url1: u1,
+                            rev1: r1,
+                            url2: u2,
+                            rev2: r2,
+                            environment: env,
+                            auth: auth
+                        )
+                        async let infoTask = try? await AppContainer.shared.svnProvider.info(
+                            target: u1,
+                            revision: r1,
+                            environment: env,
+                            auth: auth
+                        )
+                        return try await (diffTask, infoTask)
+                    }
+                    self.isUrl1File = (info1?.nodeKind == "file")
+                    self.changedPaths = summary.map { VcsChangedPath(action: $0.action, path: $0.path) }
+                } else if let localRepo = validRepoPath {
+                    let res = try await AppContainer.shared.runSvnInteractive(repoPath: localRepo) { env, auth in
+                        try await AppContainer.shared.svnProvider.diffRevisions(
+                            target: ".",
+                            repoPath: localRepo,
+                            rev1: r1,
+                            rev2: r2,
+                            environment: env,
+                            auth: auth
+                        )
+                    }
+                    self.isUrl1File = false
+                    self.changedPaths = res
                 }
-                self.changedPaths = res
             } catch {
                 AlertHelper.showError(error)
             }
@@ -1496,13 +2631,28 @@ struct SvnCompareRevisionsWindowView: View {
     }
 
     private func openDiff(for ch: VcsChangedPath) {
-        let abs = PathUtils.normalize("\(repoPath)/\(ch.path)")
-        AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(
-            repoPath: repoPath,
-            filePath: abs,
-            leftRev: rev1,
-            rightRev: rev2
-        )
+        if isRemoteURLCompare {
+            let u1 = SvnURLHelper.trimTrailingSlash(url1)
+            let u2 = SvnURLHelper.trimTrailingSlash(url2)
+            let leftURL = isUrl1File ? u1 : SvnURLHelper.appendRelativePath(ch.path, to: u1)
+            let rightURL = isUrl1File ? u2 : SvnURLHelper.appendRelativePath(ch.path, to: u2)
+            AppContainer.shared.windowCoordinator.openDiffBetweenURLs(
+                repoPath: validRepoPath,
+                leftURL: leftURL,
+                leftRev: rev1,
+                rightURL: rightURL,
+                rightRev: rev2
+            )
+        } else if let localRepo = validRepoPath {
+            let abs = PathUtils.normalize("\(localRepo)/\(ch.path)")
+            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(
+                repoPath: localRepo,
+                filePath: abs,
+                leftRev: rev1,
+                rightRev: rev2,
+                vcsType: .svn
+            )
+        }
     }
 }
 

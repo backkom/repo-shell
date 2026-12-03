@@ -9,6 +9,8 @@ import RepoShellServices
 struct SvnCommitWindowView: View {
     let repoPath: String
     let preselectedPaths: [String]
+    let scopePaths: [String]
+    let windowKey: String
 
     @State private var repoURL: String = ""
     @State private var wcRevision: String = ""
@@ -262,7 +264,7 @@ struct SvnCommitWindowView: View {
                 Spacer()
 
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-commit-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey)
                 }
                 .keyboardShortcut(.escape, modifiers: [])
 
@@ -421,6 +423,14 @@ struct SvnCommitWindowView: View {
         }
     }
 
+    private func isCommittable(_ entry: SvnDetailedStatusItem) -> Bool {
+        let status = entry.item.status
+        guard status != .normal && status != .ignored && status != .external else { return false }
+        return scopePaths.isEmpty || scopePaths.contains {
+            PathUtils.isPath(entry.item.absolutePath, insideOrEqualTo: $0)
+        }
+    }
+
     private func refresh(notifyStatusEngine: Bool = true) {
         refreshTask?.cancel()
         isLoading = true
@@ -451,10 +461,7 @@ struct SvnCommitWindowView: View {
                     includeUntracked: true
                 )
                 guard !Task.isCancelled else { return }
-                let committable = detailed.items.filter {
-                    let st = $0.item.status
-                    return st != .normal && st != .ignored && st != .external
-                }
+                let committable = detailed.items.filter(isCommittable)
 
                 let previousStatusByPath = Dictionary(
                     self.items.map { ($0.item.relativePath, $0.item.status) },
@@ -553,10 +560,7 @@ struct SvnCommitWindowView: View {
                 includeIgnored: false,
                 includeUntracked: true
             ) {
-                let committableTargets = targeted.items.filter {
-                    let st = $0.item.status
-                    return st != .normal && st != .ignored && st != .external
-                }
+                let committableTargets = targeted.items.filter(isCommittable)
                 if !committableTargets.isEmpty {
                     var merged = self.items
                     var indexByRel = Dictionary(uniqueKeysWithValues: merged.enumerated().map { ($0.element.item.relativePath, $0.offset) })
@@ -658,7 +662,7 @@ struct SvnCommitWindowView: View {
         let keepClVal = keepChangelists
 
         AppContainer.shared.recentHistoryStore.recordSvnCommitMessage(msg)
-        AppContainer.shared.windowCoordinator.closeWindow(key: "svn-commit-\(repoPath)")
+        AppContainer.shared.windowCoordinator.closeWindow(key: windowKey)
 
         AppContainer.shared.windowCoordinator.runTaskWithProgress(
             title: L("SVN Commit", "SVN 提交") + " — \(URL(fileURLWithPath: repoPath).lastPathComponent)",
@@ -1049,12 +1053,12 @@ struct SvnModificationsWindowView: View {
 // MARK: - SVN Show Log Window
 
 struct SvnLogWindowView: View {
-    let repoPath: String
+    let repoPath: String?
     let initialPathFilter: String?
 
     @State private var commits: [VcsCommit] = []
     @State private var commitIndexByID: [String: VcsCommit] = [:]
-    @State private var selectedCommitID: String?
+    @State private var selectedCommitIDs: Set<String> = []
     @State private var displayedCommitID: String?
     @State private var detailUpdateTask: Task<Void, Never>?
     @State private var loadTask: Task<Void, Never>?
@@ -1063,18 +1067,46 @@ struct SvnLogWindowView: View {
     @State private var stopOnCopy: Bool = false
     @State private var useMergeHistory: Bool = false
     @State private var targetPathFilter: String
+    @State private var resolvedTargetURL: String = ""
+    @State private var resolvedRepoRootURL: String = ""
     @State private var isLoading: Bool = false
     @State private var editingCommit: VcsCommit?
     @State private var canLoadMore: Bool = true
 
-    init(repoPath: String, initialPathFilter: String? = nil) {
+    init(repoPath: String?, initialPathFilter: String? = nil) {
         self.repoPath = repoPath
         self.initialPathFilter = initialPathFilter
         _targetPathFilter = State(initialValue: initialPathFilter ?? "")
     }
 
+    private var validRepoPath: String? {
+        guard let repoPath else { return nil }
+        let trimmed = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !SvnURLHelper.isRemoteURL(trimmed) else { return nil }
+        return trimmed
+    }
+
+    private var isRemoteContext: Bool {
+        validRepoPath == nil || SvnURLHelper.isRemoteURL(targetPathFilter)
+    }
+
+    private var effectiveLogTarget: String {
+        if !targetPathFilter.isEmpty { return targetPathFilter }
+        if validRepoPath != nil { return "." }
+        return resolvedTargetURL
+    }
+
+    private var effectiveRemoteURL: String {
+        if !resolvedTargetURL.isEmpty { return resolvedTargetURL }
+        if SvnURLHelper.isRemoteURL(targetPathFilter) { return targetPathFilter }
+        return ""
+    }
+
     private var targetSelectedCommitID: String? {
-        selectedCommitID ?? commits.first?.id
+        if let firstMatch = commits.first(where: { selectedCommitIDs.contains($0.id) }) {
+            return firstMatch.id
+        }
+        return commits.first?.id
     }
 
     private var activeCommit: VcsCommit? {
@@ -1086,6 +1118,31 @@ struct SvnLogWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if isRemoteContext || !targetPathFilter.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: isRemoteContext ? "network" : "doc.text")
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
+                    Text(effectiveRemoteURL.isEmpty ? targetPathFilter : effectiveRemoteURL)
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer()
+                    if selectedCommitIDs.count > 1 {
+                        Text(String(format: L("%d revisions selected", "已选择 %d 个修订"), selectedCommitIDs.count))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+
+                Divider()
+            }
+
             HStack(spacing: 8) {
                 SearchInputField(
                     placeholder: L("Search author / message / path…", "搜索作者 / 提交信息 / 路径…"),
@@ -1147,23 +1204,20 @@ struct SvnLogWindowView: View {
                     } else {
                         LogCommitsTableView(
                             commits: commits,
-                            selectedCommitIDs: Binding(
-                                get: { selectedCommitID.map { [$0] } ?? [] },
-                                set: { selectedCommitID = $0.first }
-                            ),
+                            selectedCommitIDs: $selectedCommitIDs,
                             layoutStyle: .svn,
                             showsGraph: false,
-                            allowsMultipleSelection: false,
+                            allowsMultipleSelection: true,
                             shaWidth: 72,
                             authorWidth: 100,
                             dateWidth: 140,
                             horizontalPadding: 12,
                             columnSpacing: 10,
-                            onPopulateContextMenu: { clickedCommit, _, menu in
-                                populateSvnLogContextMenu(menu, commit: clickedCommit)
+                            onPopulateContextMenu: { clickedCommit, selectedCommits, menu in
+                                populateSvnLogContextMenu(menu, commit: clickedCommit, selectedCommits: selectedCommits)
                             }
                         )
-                        .onChange(of: selectedCommitID) { _ in
+                        .onChange(of: selectedCommitIDs) { _ in
                             scheduleDetailRefresh()
                         }
                     }
@@ -1186,7 +1240,8 @@ struct SvnLogWindowView: View {
                 // Detail bottom split (decoupled from row highlight)
                 if let commit = activeCommit {
                     SvnLogDetailSection(
-                        repoPath: repoPath,
+                        repoPath: validRepoPath,
+                        repoRootURL: resolvedRepoRootURL,
                         commit: commit,
                         onEditMessage: { editingCommit = commit },
                         onDiffChangedPath: { ch in diffChangedPath(ch, revision: commit.hash) }
@@ -1201,7 +1256,10 @@ struct SvnLogWindowView: View {
                 }
             }
         }
-        .onAppear { loadInitial() }
+        .onAppear {
+            resolveTargetInfoIfNeeded()
+            loadInitial()
+        }
         .onDisappear {
             detailUpdateTask?.cancel()
             detailUpdateTask = nil
@@ -1209,7 +1267,11 @@ struct SvnLogWindowView: View {
             loadTask = nil
         }
         .sheet(item: $editingCommit) { commit in
-            SvnEditLogMessageSheet(repoPath: repoPath, commit: commit) { newMsg in
+            SvnEditLogMessageSheet(
+                repoPath: validRepoPath,
+                targetURL: effectiveRemoteURL.isEmpty ? nil : effectiveRemoteURL,
+                commit: commit
+            ) { newMsg in
                 if let idx = commits.firstIndex(where: { $0.id == commit.id }) {
                     let lines = newMsg.components(separatedBy: .newlines)
                     commits[idx].subject = lines.first ?? ""
@@ -1227,15 +1289,6 @@ struct SvnLogWindowView: View {
         max(20, AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences.svnLogLimit)
     }
 
-    private func colorForAction(_ act: String) -> Color {
-        switch act {
-        case "A": return .green
-        case "D": return .red
-        case "R": return .purple
-        default: return .blue
-        }
-    }
-
     private func scheduleDetailRefresh() {
         let targetID = targetSelectedCommitID
         detailUpdateTask?.cancel()
@@ -1251,21 +1304,54 @@ struct SvnLogWindowView: View {
         }
     }
 
+    private func resolveTargetInfoIfNeeded() {
+        let target = effectiveLogTarget
+        guard !target.isEmpty else { return }
+        let remote = isRemoteContext
+        let localRepo = validRepoPath
+        Task {
+            if let info = try? await AppContainer.shared.runSvnInteractive(
+                repoPath: localRepo,
+                targetURL: remote ? target : nil
+            ) { env, auth in
+                try await AppContainer.shared.svnProvider.info(
+                    target: target,
+                    workingDirectory: remote ? nil : localRepo,
+                    environment: env,
+                    auth: auth
+                )
+            } {
+                if self.resolvedTargetURL.isEmpty {
+                    self.resolvedTargetURL = info.url
+                }
+                if self.resolvedRepoRootURL.isEmpty {
+                    self.resolvedRepoRootURL = info.repositoryRoot
+                }
+            }
+        }
+    }
+
     private func loadInitial() {
+        let target = effectiveLogTarget
+        guard !target.isEmpty else { return }
         loadTask?.cancel()
         isLoading = true
-        let target = targetPathFilter.isEmpty ? "." : targetPathFilter
         let limit = pageSize()
         let revRange = revisionRange.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remote = isRemoteContext
+        let localRepo = validRepoPath
         loadTask = Task {
             defer {
                 if !Task.isCancelled { isLoading = false }
             }
             do {
-                let res = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+                let res = try await AppContainer.shared.runSvnInteractive(
+                    repoPath: localRepo,
+                    targetURL: remote ? target : nil
+                ) { env, auth in
                     try await AppContainer.shared.svnProvider.svnLog(
                         target: target,
-                        repoPath: repoPath,
+                        repoPath: remote ? nil : localRepo,
                         revisionRange: revRange.isEmpty ? nil : revRange,
                         limit: limit,
                         searchQuery: searchQuery.isEmpty ? nil : searchQuery,
@@ -1282,8 +1368,11 @@ struct SvnLogWindowView: View {
                 self.commits = res
                 self.commitIndexByID = index
                 self.canLoadMore = res.count >= limit
-                if selectedCommitID == nil || index[selectedCommitID ?? ""] == nil {
-                    selectedCommitID = res.first?.id
+                let validSelected = self.selectedCommitIDs.filter { index[$0] != nil }
+                if validSelected.isEmpty, let firstID = res.first?.id {
+                    self.selectedCommitIDs = [firstID]
+                } else {
+                    self.selectedCommitIDs = validSelected
                 }
                 displayedCommitID = targetSelectedCommitID
             } catch {
@@ -1297,20 +1386,26 @@ struct SvnLogWindowView: View {
             canLoadMore = false
             return
         }
+        let target = effectiveLogTarget
+        guard !target.isEmpty else { return }
         loadTask?.cancel()
         isLoading = true
         let limit = pageSize()
-        let target = targetPathFilter.isEmpty ? "." : targetPathFilter
         let range = "\(lastRev - 1):1"
+        let remote = isRemoteContext
+        let localRepo = validRepoPath
         loadTask = Task {
             defer {
                 if !Task.isCancelled { isLoading = false }
             }
             do {
-                let next = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+                let next = try await AppContainer.shared.runSvnInteractive(
+                    repoPath: localRepo,
+                    targetURL: remote ? target : nil
+                ) { env, auth in
                     try await AppContainer.shared.svnProvider.svnLog(
                         target: target,
-                        repoPath: repoPath,
+                        repoPath: remote ? nil : localRepo,
                         revisionRange: range,
                         limit: limit,
                         searchQuery: searchQuery.isEmpty ? nil : searchQuery,
@@ -1335,13 +1430,14 @@ struct SvnLogWindowView: View {
     }
 
     private func updateToRevision(_ rev: String) {
+        guard let localRepo = validRepoPath else { return }
         AppContainer.shared.windowCoordinator.runTaskWithProgress(
             title: L("Update to Revision r\(rev)", "更新至版本 r\(rev)"),
-            repoPath: repoPath
+            repoPath: localRepo
         ) { onLine in
-            try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+            try await AppContainer.shared.runSvnInteractive(repoPath: localRepo) { env, auth in
                 try await AppContainer.shared.svnProvider.update(
-                    repoPath: repoPath,
+                    repoPath: localRepo,
                     options: SvnUpdateOptions(revision: rev),
                     environment: env,
                     auth: auth,
@@ -1351,19 +1447,21 @@ struct SvnLogWindowView: View {
         }
     }
 
-    private func revertRevisionChanges(_ rev: String) {
+    private func revertRevisionChanges(_ revs: [String]) {
+        guard let localRepo = validRepoPath, !revs.isEmpty else { return }
+        let revLabel = revs.map { "r\($0)" }.joined(separator: ", ")
         guard AlertHelper.confirm(
             title: L("Revert Revision Changes", "撤销修订更改"),
-            message: String(format: L("Reverse-merge changes from r%@ into the working copy?", "确定要将 r%@ 的更改反向合并回工作副本吗？"), rev)
+            message: String(format: L("Reverse-merge changes from %@ into the working copy?", "确定要将 %@ 的更改反向合并回工作副本吗？"), revLabel)
         ) else { return }
         AppContainer.shared.windowCoordinator.runTaskWithProgress(
-            title: L("Revert Changes from r\(rev)", "撤销修订 r\(rev)"),
-            repoPath: repoPath
+            title: L("Revert Changes from \(revLabel)", "撤销修订 \(revLabel)"),
+            repoPath: localRepo
         ) { onLine in
-            try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+            try await AppContainer.shared.runSvnInteractive(repoPath: localRepo) { env, auth in
                 try await AppContainer.shared.svnProvider.revertRevisionChanges(
-                    repoPath: repoPath,
-                    revisions: [rev],
+                    repoPath: localRepo,
+                    revisions: revs,
                     environment: env,
                     auth: auth,
                     onOutputLine: { line, _ in onLine(line) }
@@ -1372,55 +1470,152 @@ struct SvnLogWindowView: View {
         }
     }
 
-    private func populateSvnLogContextMenu(_ menu: NSMenu, commit: VcsCommit) {
-        menu.addItem(ClosureMenuItem(title: L("Update Working Copy to Revision %@", "更新工作副本至 r%@")
-            .replacingOccurrences(of: "%@", with: commit.hash)) {
-            updateToRevision(commit.hash)
-        })
-        menu.addItem(ClosureMenuItem(title: L("Revert Changes from Revision r\(commit.hash)…", "撤销此修订的更改 (r\(commit.hash))…")) {
-            revertRevisionChanges(commit.hash)
-        })
+    private func populateSvnLogContextMenu(_ menu: NSMenu, commit: VcsCommit, selectedCommits: [VcsCommit]) {
+        let chosen = selectedCommits.isEmpty ? [commit] : selectedCommits
+        var seenRevs = Set<String>()
+        let sortedRevs = chosen
+            .map(\.hash)
+            .filter { seenRevs.insert($0).inserted }
+            .sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }
+        let revRangeArg = sortedRevs.joined(separator: ",")
+        let revLabel = sortedRevs.count == 1 ? "r\(sortedRevs[0])" : String(format: L("%d revisions", "%d 个修订"), sortedRevs.count)
+        let sourceURL = effectiveRemoteURL
+
+        if !sourceURL.isEmpty {
+            menu.addItem(ClosureMenuItem(title: String(format: L("Merge %@ to Another Path (No Checkout)…", "合并 %@ 到其他路径（免签出）…"), revLabel)) {
+                AppContainer.shared.windowCoordinator.openSvnRemoteMerge(
+                    repoPath: validRepoPath,
+                    initialSourceURL: sourceURL,
+                    initialTargetURL: "",
+                    initialRevisionRange: revRangeArg,
+                    initialReverseMerge: false,
+                    lockTarget: false
+                )
+            })
+            menu.addItem(ClosureMenuItem(title: String(format: L("Reverse-Merge (Undo) %@ on Remote…", "在线反向合并撤销 %@…"), revLabel)) {
+                AppContainer.shared.windowCoordinator.openSvnRemoteMerge(
+                    repoPath: validRepoPath,
+                    initialSourceURL: sourceURL,
+                    initialTargetURL: sourceURL,
+                    initialRevisionRange: revRangeArg,
+                    initialReverseMerge: true,
+                    lockTarget: true
+                )
+            })
+            menu.addItem(.separator())
+        }
+
+        if !isRemoteContext {
+            menu.addItem(ClosureMenuItem(title: L("Update Working Copy to Revision %@", "更新工作副本至 r%@")
+                .replacingOccurrences(of: "%@", with: commit.hash)) {
+                updateToRevision(commit.hash)
+            })
+            menu.addItem(ClosureMenuItem(title: String(format: L("Revert Changes from %@ in Working Copy…", "在工作副本撤销 %@ 的更改…"), revLabel)) {
+                revertRevisionChanges(sortedRevs)
+            })
+        }
+
         menu.addItem(ClosureMenuItem(title: L("Edit Log Message…", "编辑日志信息…")) {
             editingCommit = commit
         })
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: L("Compare with Working Copy", "与工作副本对比")) {
-            AppContainer.shared.windowCoordinator.openCompareRevisions(
-                repoPath: repoPath,
-                rev1: commit.hash,
-                rev2: "HEAD"
+
+        if !isRemoteContext, let localRepo = validRepoPath {
+            menu.addItem(ClosureMenuItem(title: L("Compare with Working Copy", "与工作副本对比")) {
+                AppContainer.shared.windowCoordinator.openCompareRevisions(
+                    repoPath: localRepo,
+                    rev1: commit.hash,
+                    rev2: "HEAD"
+                )
+            })
+        }
+
+        if sortedRevs.count == 2 {
+            let older = sortedRevs[0]
+            let newer = sortedRevs[1]
+            menu.addItem(ClosureMenuItem(title: L("Compare r\(older) ↔ r\(newer)", "对比 r\(older) ↔ r\(newer)")) {
+                if !sourceURL.isEmpty {
+                    AppContainer.shared.windowCoordinator.openSvnCompareURLs(
+                        repoPath: validRepoPath,
+                        url1: sourceURL,
+                        rev1: older,
+                        url2: sourceURL,
+                        rev2: newer
+                    )
+                } else if let localRepo = validRepoPath {
+                    AppContainer.shared.windowCoordinator.openCompareRevisions(repoPath: localRepo, rev1: older, rev2: newer)
+                }
+            })
+        }
+
+        if let num = Int(commit.hash), num > 1 {
+            menu.addItem(ClosureMenuItem(title: L("Compare with Previous Revision", "与前一修订对比")) {
+                let prev = String(num - 1)
+                if isRemoteContext, !sourceURL.isEmpty {
+                    AppContainer.shared.windowCoordinator.openSvnCompareURLs(
+                        repoPath: validRepoPath,
+                        url1: sourceURL,
+                        rev1: prev,
+                        url2: sourceURL,
+                        rev2: commit.hash
+                    )
+                } else if let localRepo = validRepoPath {
+                    AppContainer.shared.windowCoordinator.openCompareRevisions(
+                        repoPath: localRepo,
+                        rev1: prev,
+                        rev2: commit.hash
+                    )
+                }
+            })
+        }
+
+        menu.addItem(ClosureMenuItem(title: L("Browse Repository at r\(commit.hash)", "在 r\(commit.hash) 浏览版本库")) {
+            AppContainer.shared.windowCoordinator.openSvnRepoBrowser(
+                repoPath: validRepoPath,
+                initialURL: sourceURL,
+                revision: commit.hash,
+                forceNewWindow: true
             )
         })
-        menu.addItem(ClosureMenuItem(title: L("Compare with Previous Revision", "与前一修订对比")) {
-            if let num = Int(commit.hash), num > 1 {
-                AppContainer.shared.windowCoordinator.openCompareRevisions(
-                    repoPath: repoPath,
-                    rev1: String(num - 1),
-                    rev2: commit.hash
-                )
-            }
-        })
-        menu.addItem(ClosureMenuItem(title: L("Browse Repository at r\(commit.hash)", "在 r\(commit.hash) 浏览版本库")) {
-            AppContainer.shared.windowCoordinator.openRepoBrowser(repoPath: repoPath, revision: commit.hash)
-        })
-        menu.addItem(ClosureMenuItem(title: L("Copy Revision Number", "拷贝版本号")) {
+        menu.addItem(ClosureMenuItem(title: sortedRevs.count > 1 ? L("Copy Revision Numbers", "拷贝版本号") : L("Copy Revision Number", "拷贝版本号")) {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(commit.hash, forType: .string)
+            NSPasteboard.general.setString(revRangeArg, forType: .string)
         })
     }
 
     private func diffChangedPath(_ ch: VcsChangedPath, revision: String) {
         guard let revNum = Int(revision), revNum > 1 else { return }
+        let localRepo = validRepoPath
+        let targetHint = effectiveRemoteURL.isEmpty ? effectiveLogTarget : effectiveRemoteURL
+        let cachedRoot = resolvedRepoRootURL
         Task {
             do {
-                let info = try await AppContainer.shared.svnProvider.info(target: repoPath, workingDirectory: repoPath)
-                let rootURL = info.repositoryRoot.hasSuffix("/") ? String(info.repositoryRoot.dropLast()) : info.repositoryRoot
-                let relURLPath = ch.path.hasPrefix("/") ? ch.path : "/\(ch.path)"
-                let fullURL = "\(rootURL)\(relURLPath)"
-                AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(
-                    repoPath: repoPath,
-                    filePath: fullURL,
+                let rootURL: String
+                if !cachedRoot.isEmpty {
+                    rootURL = cachedRoot
+                } else {
+                    let info = try await AppContainer.shared.runSvnInteractive(
+                        repoPath: localRepo,
+                        targetURL: targetHint.isEmpty ? nil : targetHint
+                    ) { env, auth in
+                        try await AppContainer.shared.svnProvider.info(
+                            target: localRepo ?? targetHint,
+                            workingDirectory: localRepo,
+                            environment: env,
+                            auth: auth
+                        )
+                    }
+                    rootURL = info.repositoryRoot
+                    await MainActor.run {
+                        self.resolvedRepoRootURL = info.repositoryRoot
+                    }
+                }
+                let fullURL = SvnURLHelper.appendRelativePath(ch.path, to: rootURL)
+                AppContainer.shared.windowCoordinator.openDiffBetweenURLs(
+                    repoPath: localRepo,
+                    leftURL: fullURL,
                     leftRev: String(revNum - 1),
+                    rightURL: fullURL,
                     rightRev: revision
                 )
             } catch {
@@ -1431,7 +1626,8 @@ struct SvnLogWindowView: View {
 }
 
 private struct SvnLogDetailSection: View, Equatable {
-    let repoPath: String
+    let repoPath: String?
+    let repoRootURL: String
     let commit: VcsCommit
     let onEditMessage: () -> Void
     let onDiffChangedPath: (VcsChangedPath) -> Void
@@ -1439,7 +1635,7 @@ private struct SvnLogDetailSection: View, Equatable {
     @State private var selectedPathID: String?
 
     static func == (lhs: SvnLogDetailSection, rhs: SvnLogDetailSection) -> Bool {
-        lhs.repoPath == rhs.repoPath && lhs.commit == rhs.commit
+        lhs.repoPath == rhs.repoPath && lhs.repoRootURL == rhs.repoRootURL && lhs.commit == rhs.commit
     }
 
     var body: some View {
@@ -1523,13 +1719,7 @@ private struct SvnLogDetailSection: View, Equatable {
                             onDiffChangedPath(ch)
                         }
                         Button(L("Blame at r\(commit.hash)", "在 r\(commit.hash) 追溯")) {
-                            AppContainer.shared.windowCoordinator.openBlameResult(
-                                repoPath: repoPath,
-                                filePath: ch.path,
-                                revision: commit.hash,
-                                ignoreWhitespace: false,
-                                hideAuthorAndDate: false
-                            )
+                            openBlameForChangedPath(ch)
                         }
                     }
                 }
@@ -1542,10 +1732,31 @@ private struct SvnLogDetailSection: View, Equatable {
             }
         }
     }
+
+    private func openBlameForChangedPath(_ ch: VcsChangedPath) {
+        Task {
+            var root = repoRootURL
+            if root.isEmpty, let repoPath {
+                root = (try? await AppContainer.shared.svnProvider.info(target: repoPath, workingDirectory: repoPath))?.repositoryRoot ?? ""
+            }
+            let target = !root.isEmpty
+                ? SvnURLHelper.appendRelativePath(ch.path, to: root)
+                : ch.path
+            AppContainer.shared.windowCoordinator.openBlameResult(
+                repoPath: repoPath ?? "",
+                filePath: target,
+                revision: commit.hash,
+                ignoreWhitespace: false,
+                hideAuthorAndDate: false,
+                vcsType: .svn
+            )
+        }
+    }
 }
 
 private struct SvnEditLogMessageSheet: View {
-    let repoPath: String
+    let repoPath: String?
+    let targetURL: String?
     let commit: VcsCommit
     let onSaved: (String) -> Void
     let onCancel: () -> Void
@@ -1553,8 +1764,9 @@ private struct SvnEditLogMessageSheet: View {
     @State private var text: String
     @State private var isSaving = false
 
-    init(repoPath: String, commit: VcsCommit, onSaved: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+    init(repoPath: String?, targetURL: String?, commit: VcsCommit, onSaved: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
         self.repoPath = repoPath
+        self.targetURL = targetURL
         self.commit = commit
         self.onSaved = onSaved
         self.onCancel = onCancel
@@ -1587,9 +1799,10 @@ private struct SvnEditLogMessageSheet: View {
                     Task {
                         defer { isSaving = false }
                         do {
-                            _ = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+                            _ = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath, targetURL: targetURL) { env, auth in
                                 try await AppContainer.shared.svnProvider.editRevisionLog(
                                     repoPath: repoPath,
+                                    targetURL: targetURL,
                                     revision: commit.hash,
                                     newMessage: text,
                                     environment: env,

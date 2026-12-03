@@ -924,18 +924,30 @@ struct SvnAddToIgnoreWindowView: View {
 // MARK: - SVN Info
 
 struct SvnInfoWindowView: View {
-    let repoPath: String
+    let repoPath: String?
     let targetPath: String
+    var isRemoteURL: Bool = false
 
     @State private var info: SvnInfoResult?
     @State private var rawOutput: String = ""
+
+    private var validRepoPath: String? {
+        guard let repoPath, !repoPath.isEmpty, !SvnURLHelper.isRemoteURL(repoPath) else { return nil }
+        return repoPath
+    }
+
+    private var effectiveRemote: Bool {
+        isRemoteURL || SvnURLHelper.isRemoteURL(targetPath)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let info {
                 Form {
-                    LabeledContent(L("Path:", "路径："), value: targetPath)
-                    LabeledContent(L("Working Copy Root:", "工作副本根目录："), value: info.wcRoot ?? repoPath)
+                    LabeledContent(effectiveRemote ? L("Target URL:", "目标地址：") : L("Path:", "路径："), value: targetPath)
+                    if !effectiveRemote, let wcRoot = info.wcRoot ?? validRepoPath {
+                        LabeledContent(L("Working Copy Root:", "工作副本根目录："), value: wcRoot)
+                    }
                     LabeledContent(L("URL:", "版本库 URL："), value: info.url)
                     LabeledContent(L("Relative URL:", "相对路径："), value: info.relativeURL)
                     LabeledContent(L("Repository Root:", "仓库根地址："), value: info.repositoryRoot)
@@ -969,13 +981,15 @@ struct SvnInfoWindowView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(info.url, forType: .string)
                     }
-                    Button(L("Relocate…", "重定位…")) {
-                        AppContainer.shared.windowCoordinator.dispatch(
-                            action: .svnRelocate,
-                            repoPath: repoPath,
-                            targetDir: repoPath,
-                            selectedPaths: [repoPath]
-                        )
+                    if !effectiveRemote, let localRepo = validRepoPath {
+                        Button(L("Relocate…", "重定位…")) {
+                            AppContainer.shared.windowCoordinator.dispatch(
+                                action: .svnRelocate,
+                                repoPath: localRepo,
+                                targetDir: localRepo,
+                                selectedPaths: [localRepo]
+                            )
+                        }
                     }
                 }
                 Spacer()
@@ -988,10 +1002,21 @@ struct SvnInfoWindowView: View {
         }
         .onAppear {
             Task {
-                if let res = try? await AppContainer.shared.svnProvider.info(target: targetPath, workingDirectory: repoPath) {
+                do {
+                    let res = try await AppContainer.shared.runSvnInteractive(
+                        repoPath: validRepoPath,
+                        targetURL: effectiveRemote ? targetPath : nil
+                    ) { env, auth in
+                        try await AppContainer.shared.svnProvider.info(
+                            target: targetPath,
+                            workingDirectory: effectiveRemote ? nil : validRepoPath,
+                            environment: env,
+                            auth: auth
+                        )
+                    }
                     self.info = res
-                } else {
-                    self.rawOutput = L("Failed to read svn info.", "无法读取 svn info。")
+                } catch {
+                    self.rawOutput = error.localizedDescription
                 }
             }
         }

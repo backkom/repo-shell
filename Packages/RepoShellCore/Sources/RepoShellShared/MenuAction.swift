@@ -448,9 +448,12 @@ public enum MenuVisibilityResolver {
         items.append(.item(action: .svnUpdate, title: loc.string("menu.svnUpdate")))
         items.append(.item(action: .svnUpdateToRevision, title: loc.string("menu.svnUpdateToRevision")))
 
-        let commitTitle = branchName.isEmpty
-            ? loc.string("menu.svnCommit")
-            : String(format: loc.string("menu.svnCommitBranch"), branchName)
+        var commitTitle = loc.string("menu.svnCommitContext")
+        if forToolbar {
+            commitTitle = branchName.isEmpty
+                ? loc.string("menu.svnCommit")
+                : String(format: loc.string("menu.svnCommitBranch"), branchName)
+        }
         items.append(.item(action: .svnCommit, title: commitTitle))
 
         if !forToolbar, let file = singleFileSelected {
@@ -558,10 +561,12 @@ public enum MenuVisibilityResolver {
 
         var items: [ResolvedMenuItem] = []
 
-        // Top primary action: Commit (with current branch)
-        let commitTitle = branchName.isEmpty
-            ? loc.string("menu.gitCommit")
-            : String(format: loc.string("menu.gitCommitBranch"), branchName)
+        var commitTitle = loc.string("menu.gitCommitContext")
+        if forToolbar {
+            commitTitle = branchName.isEmpty
+                ? loc.string("menu.gitCommit")
+                : String(format: loc.string("menu.gitCommitBranch"), branchName)
+        }
         items.append(.item(action: .gitCommit, title: commitTitle))
 
         if !forToolbar, let file = singleFileSelected {

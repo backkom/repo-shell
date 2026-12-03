@@ -8,6 +8,7 @@ public enum VcsError: LocalizedError, Sendable {
     case invalidRepository(String)
     case unsupportedInV1(String)
     case parseError(String)
+    case invalidState(String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +27,8 @@ public enum VcsError: LocalizedError, Sendable {
             return "\(feature) will be supported in V2."
         case .parseError(let detail):
             return "Parse error: \(detail)"
+        case .invalidState(let message):
+            return message
         }
     }
 }

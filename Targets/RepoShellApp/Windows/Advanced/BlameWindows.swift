@@ -70,7 +70,7 @@ struct BlameResultWindowView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 FileTypeIconView(path: filePath)
-                Text(PathUtils.relativePath(of: filePath, inside: repoPath) ?? filePath)
+                Text(SvnURLHelper.isRemoteURL(filePath) ? filePath : (PathUtils.relativePath(of: filePath, inside: repoPath) ?? filePath))
                     .font(.headline)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -91,7 +91,7 @@ struct BlameResultWindowView: View {
                 )
 
                 Button(L("Show File Log", "显示文件日志")) {
-                    AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [filePath])
+                    openLogForFile()
                 }
                 .controlSize(.small)
             }
@@ -136,7 +136,7 @@ struct BlameResultWindowView: View {
                                 }
                                 Divider()
                                 Button(L("Show File Log", "显示文件日志")) {
-                                    AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [filePath])
+                                    openLogForFile()
                                 }
                                 if vcsType == .git {
                                     Button(L("Diff Commit with Previous", "对比该提交前后差异")) {
@@ -187,10 +187,15 @@ struct BlameResultWindowView: View {
             defer { isLoading = false }
             do {
                 let loaded: [VcsBlameLine]
-                if vcsType == .svn {
-                    loaded = try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
+                let isRemoteFile = SvnURLHelper.isRemoteURL(filePath)
+                if vcsType == .svn || isRemoteFile {
+                    let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
+                    loaded = try await AppContainer.shared.runSvnInteractive(
+                        repoPath: validRepo,
+                        targetURL: isRemoteFile ? filePath : nil
+                    ) { env, auth in
                         try await AppContainer.shared.svnProvider.svnBlame(
-                            repoPath: repoPath,
+                            repoPath: validRepo,
                             target: filePath,
                             revision: revision == "WORKING" ? nil : revision,
                             ignoreWhitespace: ignoreWhitespace,
@@ -212,6 +217,15 @@ struct BlameResultWindowView: View {
             } catch {
                 AlertHelper.showError(error)
             }
+        }
+    }
+
+    private func openLogForFile() {
+        let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
+        if vcsType == .svn || SvnURLHelper.isRemoteURL(filePath) {
+            AppContainer.shared.windowCoordinator.openSvnLog(repoPath: validRepo, target: filePath)
+        } else {
+            AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [filePath])
         }
     }
 
