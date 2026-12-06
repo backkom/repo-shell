@@ -4,6 +4,11 @@ import RepoShellVcs
 
 struct SwitchCheckoutWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var targetRef: String = ""
     @State private var createNewBranch = false
@@ -15,9 +20,12 @@ struct SwitchCheckoutWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 Section(header: Text(L("Switch / Checkout Target", "签出目标"))) {
-                    RefSelectionPicker(repoPath: repoPath, selectedRef: $targetRef, allowHEAD: false)
+                    RefSelectionPicker(repoPath: repoPath, selectedRef: $targetRef, allowHEAD: false, remoteSession: remoteSession)
                 }
                 Section(header: Text(L("Options", "选项"))) {
                     Toggle(L("Create new branch", "创建新分支"), isOn: $createNewBranch)
@@ -36,15 +44,21 @@ struct SwitchCheckoutWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "checkout-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "checkout-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Checkout", "签出")) {
                     let target = targetRef
                     let branch = createNewBranch ? newBranchName.trimmingCharacters(in: .whitespaces) : nil
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "checkout-\(repoPath)")
-                    AppContainer.shared.windowCoordinator.runTaskWithProgress(title: L("Git Checkout", "Git 签出"), repoPath: repoPath) { _ in
-                        try await AppContainer.shared.gitProvider.checkout(
+                    let provider = context.gitProvider
+                    remoteSession?.beginOperation()
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "checkout-\(context.windowKeyScope)")
+                    AppContainer.shared.windowCoordinator.runTaskWithProgress(
+                        title: L("Git Checkout", "Git 签出"),
+                        repoPath: repoPath,
+                        remoteSession: remoteSession
+                    ) { _ in
+                        try await provider.checkout(
                             repoPath: repoPath,
                             target: target,
                             createBranchName: branch,
@@ -54,6 +68,7 @@ struct SwitchCheckoutWindowView: View {
                             track: track
                         )
                     }
+                    remoteSession?.endOperation()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(targetRef.isEmpty || (createNewBranch && newBranchName.trimmingCharacters(in: .whitespaces).isEmpty))
@@ -67,6 +82,16 @@ struct SwitchCheckoutWindowView: View {
 struct CreateBranchWindowView: View {
     let repoPath: String
     var initialStartPoint: String = "HEAD"
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
+
+    private var resolvedWindowKey: String {
+        windowKey ?? "create-branch-\(context.windowKeyScope)"
+    }
 
     @State private var branchName: String = ""
     @State private var startPoint: String
@@ -74,18 +99,23 @@ struct CreateBranchWindowView: View {
     @State private var checkoutAfter = true
     @State private var track = false
 
-    init(repoPath: String, initialStartPoint: String = "HEAD") {
+    init(repoPath: String, initialStartPoint: String = "HEAD", windowKey: String? = nil, remoteSession: RemoteSession? = nil) {
         self.repoPath = repoPath
         self.initialStartPoint = initialStartPoint
+        self.windowKey = windowKey
+        self.remoteSession = remoteSession
         _startPoint = State(initialValue: initialStartPoint)
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 TextField(L("Branch Name:", "分支名称："), text: $branchName)
                 Section(header: Text(L("Start Point:", "起点："))) {
-                    RefSelectionPicker(repoPath: repoPath, selectedRef: $startPoint, allowHEAD: true)
+                    RefSelectionPicker(repoPath: repoPath, selectedRef: $startPoint, allowHEAD: true, remoteSession: remoteSession)
                 }
                 Toggle(L("Switch to new branch after creation", "创建后立即签出"), isOn: $checkoutAfter)
                 Toggle(L("Overwrite if exists", "覆盖同名分支"), isOn: $force)
@@ -97,7 +127,7 @@ struct CreateBranchWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "create-branch-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: resolvedWindowKey)
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Create Branch", "创建分支")) {
@@ -105,7 +135,7 @@ struct CreateBranchWindowView: View {
                     let sp = startPoint.isEmpty ? "HEAD" : startPoint
                     Task {
                         do {
-                            _ = try await AppContainer.shared.gitProvider.createBranch(
+                            _ = try await context.gitProvider.createBranch(
                                 repoPath: repoPath,
                                 name: name,
                                 startPoint: sp,
@@ -113,8 +143,8 @@ struct CreateBranchWindowView: View {
                                 checkoutAfter: checkoutAfter,
                                 track: track
                             )
-                            AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                            AppContainer.shared.windowCoordinator.closeWindow(key: "create-branch-\(repoPath)")
+                            context.triggerLocalRefreshIfNeeded()
+                            AppContainer.shared.windowCoordinator.closeWindow(key: resolvedWindowKey)
                         } catch {
                             AlertHelper.showError(error)
                         }
@@ -132,24 +162,39 @@ struct CreateBranchWindowView: View {
 struct CreateTagWindowView: View {
     let repoPath: String
     var initialTarget: String = "HEAD"
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
+
+    private var resolvedWindowKey: String {
+        windowKey ?? "create-tag-\(context.windowKeyScope)"
+    }
 
     @State private var tagName: String = ""
     @State private var targetRef: String
     @State private var message: String = ""
     @State private var force = false
 
-    init(repoPath: String, initialTarget: String = "HEAD") {
+    init(repoPath: String, initialTarget: String = "HEAD", windowKey: String? = nil, remoteSession: RemoteSession? = nil) {
         self.repoPath = repoPath
         self.initialTarget = initialTarget
+        self.windowKey = windowKey
+        self.remoteSession = remoteSession
         _targetRef = State(initialValue: initialTarget)
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 TextField(L("Tag Name:", "标签名称："), text: $tagName)
                 Section(header: Text(L("Target Revision:", "目标版本："))) {
-                    RefSelectionPicker(repoPath: repoPath, selectedRef: $targetRef, allowHEAD: true)
+                    RefSelectionPicker(repoPath: repoPath, selectedRef: $targetRef, allowHEAD: true, remoteSession: remoteSession)
                 }
                 TextField(L("Message (optional, creates annotated tag):", "附注消息（可选）："), text: $message)
                 Toggle(L("Overwrite existing tag (-f)", "覆盖现有标签"), isOn: $force)
@@ -160,7 +205,7 @@ struct CreateTagWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "create-tag-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: resolvedWindowKey)
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Create Tag", "创建标签")) {
@@ -169,15 +214,15 @@ struct CreateTagWindowView: View {
                     let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
                         do {
-                            _ = try await AppContainer.shared.gitProvider.createTag(
+                            _ = try await context.gitProvider.createTag(
                                 repoPath: repoPath,
                                 name: name,
                                 target: target,
                                 message: msg.isEmpty ? nil : msg,
                                 force: force
                             )
-                            AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                            AppContainer.shared.windowCoordinator.closeWindow(key: "create-tag-\(repoPath)")
+                            context.triggerLocalRefreshIfNeeded()
+                            AppContainer.shared.windowCoordinator.closeWindow(key: resolvedWindowKey)
                         } catch {
                             AlertHelper.showError(error)
                         }
@@ -258,21 +303,36 @@ struct MergeWindowView: View {
 struct ResetWindowView: View {
     let repoPath: String
     var initialTarget: String = "HEAD"
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
+
+    private var resolvedWindowKey: String {
+        windowKey ?? "reset-\(context.windowKeyScope)"
+    }
 
     @State private var targetRef: String
     @State private var mode: GitResetMode = .mixed
 
-    init(repoPath: String, initialTarget: String = "HEAD") {
+    init(repoPath: String, initialTarget: String = "HEAD", windowKey: String? = nil, remoteSession: RemoteSession? = nil) {
         self.repoPath = repoPath
         self.initialTarget = initialTarget
+        self.windowKey = windowKey
+        self.remoteSession = remoteSession
         _targetRef = State(initialValue: initialTarget)
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 Section(header: Text(L("Reset Current Branch To:", "重置当前分支至："))) {
-                    RefSelectionPicker(repoPath: repoPath, selectedRef: $targetRef, allowHEAD: true)
+                    RefSelectionPicker(repoPath: repoPath, selectedRef: $targetRef, allowHEAD: true, remoteSession: remoteSession)
                 }
                 Section(header: Text(L("Reset Type:", "重置类型："))) {
                     Picker("", selection: $mode) {
@@ -290,7 +350,7 @@ struct ResetWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "reset-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: resolvedWindowKey)
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Reset", "重置")) {
@@ -302,10 +362,17 @@ struct ResetWindowView: View {
                     }
                     let target = targetRef.isEmpty ? "HEAD" : targetRef
                     let m = mode
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "reset-\(repoPath)")
-                    AppContainer.shared.windowCoordinator.runTaskWithProgress(title: L("Git Reset", "Git 重置"), repoPath: repoPath) { _ in
-                        try await AppContainer.shared.gitProvider.reset(repoPath: repoPath, target: target, mode: m)
+                    let provider = context.gitProvider
+                    remoteSession?.beginOperation()
+                    AppContainer.shared.windowCoordinator.closeWindow(key: resolvedWindowKey)
+                    AppContainer.shared.windowCoordinator.runTaskWithProgress(
+                        title: L("Git Reset", "Git 重置"),
+                        repoPath: repoPath,
+                        remoteSession: remoteSession
+                    ) { _ in
+                        try await provider.reset(repoPath: repoPath, target: target, mode: m)
                     }
+                    remoteSession?.endOperation()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: .command)
@@ -317,6 +384,11 @@ struct ResetWindowView: View {
 
 struct ReferencesWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var references: [GitReference] = []
     @State private var filteredReferences: [GitReference] = []
@@ -328,6 +400,9 @@ struct ReferencesWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             HStack(spacing: 10) {
                 Picker("", selection: $filterKind) {
                     Text(L("All", "全部")).tag(GitReferenceKind?.none)
@@ -350,7 +425,12 @@ struct ReferencesWindowView: View {
                         let arr = Array(selection)
                         if let r1 = references.first(where: { $0.id == arr[0] }),
                            let r2 = references.first(where: { $0.id == arr[1] }) {
-                            AppContainer.shared.windowCoordinator.openCompareRevisions(repoPath: repoPath, rev1: r1.shortName, rev2: r2.shortName)
+                            AppContainer.shared.windowCoordinator.openCompareRevisions(
+                                repoPath: repoPath,
+                                rev1: r1.shortName,
+                                rev2: r2.shortName,
+                                remoteSession: remoteSession
+                            )
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -382,16 +462,26 @@ struct ReferencesWindowView: View {
                     .contextMenu {
                     Button(L("Checkout", "签出")) {
                         Task {
-                            _ = try? await AppContainer.shared.gitProvider.checkout(repoPath: repoPath, target: ref.shortName)
-                            AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                            _ = try? await context.gitProvider.checkout(repoPath: repoPath, target: ref.shortName)
+                            context.triggerLocalRefreshIfNeeded()
                             await reload()
                         }
                     }
                     Button(L("Show Log", "显示日志")) {
-                        AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                        AppContainer.shared.windowCoordinator.dispatch(
+                            action: .showLog,
+                            repoPath: repoPath,
+                            targetDir: repoPath,
+                            selectedPaths: [],
+                            remoteSession: remoteSession
+                        )
                     }
                     Button(L("Repo-browser", "版本库浏览器")) {
-                        AppContainer.shared.windowCoordinator.openRepoBrowser(repoPath: repoPath, revision: ref.shortName)
+                        AppContainer.shared.windowCoordinator.openRepoBrowser(
+                            repoPath: repoPath,
+                            revision: ref.shortName,
+                            remoteSession: remoteSession
+                        )
                     }
                     Divider()
                     if ref.kind == .localBranch {
@@ -404,7 +494,7 @@ struct ReferencesWindowView: View {
                                 if AlertHelper.confirm(title: L("Delete Branch", "删除分支"), message: ref.shortName) {
                                     Task {
                                         do {
-                                            _ = try await AppContainer.shared.gitProvider.deleteBranch(repoPath: repoPath, name: ref.shortName, force: false)
+                                            _ = try await context.gitProvider.deleteBranch(repoPath: repoPath, name: ref.shortName, force: false)
                                             await reload()
                                         } catch {
                                             AlertHelper.showError(error)
@@ -416,7 +506,7 @@ struct ReferencesWindowView: View {
                     } else if ref.kind == .tag {
                         Button(L("Delete Tag", "删除标签")) {
                             Task {
-                                _ = try? await AppContainer.shared.gitProvider.deleteTag(repoPath: repoPath, name: ref.shortName)
+                                _ = try? await context.gitProvider.deleteTag(repoPath: repoPath, name: ref.shortName)
                                 await reload()
                             }
                         }
@@ -425,8 +515,8 @@ struct ReferencesWindowView: View {
                             let parts = ref.shortName.split(separator: "/", maxSplits: 1).map(String.init)
                             if parts.count == 2 && AlertHelper.confirm(title: L("Delete Remote Branch", "删除远程分支"), message: ref.shortName) {
                                 Task {
-                                    let env = AppContainer.shared.authEnv(for: repoPath)
-                                    _ = try? await AppContainer.shared.gitProvider.deleteRemoteBranch(repoPath: repoPath, remote: parts[0], branchName: parts[1], extraEnv: env)
+                                    let env = context.authEnv
+                                    _ = try? await context.gitProvider.deleteRemoteBranch(repoPath: repoPath, remote: parts[0], branchName: parts[1], extraEnv: env)
                                     await reload()
                                 }
                             }
@@ -450,9 +540,9 @@ struct ReferencesWindowView: View {
                     Button(L("Rename", "重命名")) {
                         let next = renameText.trimmingCharacters(in: .whitespaces)
                         Task {
-                            _ = try? await AppContainer.shared.gitProvider.renameBranch(repoPath: repoPath, oldName: ref.shortName, newName: next)
+                            _ = try? await context.gitProvider.renameBranch(repoPath: repoPath, oldName: ref.shortName, newName: next)
                             renameTarget = nil
-                            AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                            context.triggerLocalRefreshIfNeeded()
                             await reload()
                         }
                     }
@@ -482,7 +572,7 @@ struct ReferencesWindowView: View {
     }
 
     private func reload() async {
-        references = (try? await AppContainer.shared.gitProvider.listReferences(repoPath: repoPath)) ?? []
+        references = (try? await context.gitProvider.listReferences(repoPath: repoPath)) ?? []
         recomputeFiltered()
     }
 }

@@ -4,6 +4,11 @@ import RepoShellVcs
 
 struct PullWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var remotes: [GitRemote] = []
     @State private var remoteName: String = "origin"
@@ -19,6 +24,9 @@ struct PullWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 Picker(L("Pull from Remote:", "从远程拉取："), selection: $remoteName) {
                     ForEach(remotes) { r in Text(r.name).tag(r.name) }
@@ -52,14 +60,16 @@ struct PullWindowView: View {
             Divider()
             HStack {
                 Button(L("Manage Remotes", "管理远程")) {
-                    AppContainer.shared.windowCoordinator.openRemotes(repoPath: repoPath)
+                    AppContainer.shared.windowCoordinator.openRemotes(repoPath: repoPath, remoteSession: remoteSession)
                 }
-                Button(L("Authentication", "身份验证")) {
-                    AppContainer.shared.windowCoordinator.openAuthConfig(for: repoPath)
+                if !context.isRemote {
+                    Button(L("Authentication", "身份验证")) {
+                        AppContainer.shared.windowCoordinator.openAuthConfig(for: repoPath)
+                    }
                 }
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "pull-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "pull-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Pull", "拉取")) {
@@ -73,11 +83,18 @@ struct PullWindowView: View {
                         fetchTags: fetchTags,
                         fetchAllRemotes: fetchAllRemotes
                     )
-                    let env = AppContainer.shared.authEnv(for: repoPath)
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "pull-\(repoPath)")
-                    AppContainer.shared.windowCoordinator.runTaskWithProgress(title: L("Git Pull", "Git 拉取"), repoPath: repoPath) { log in
-                        try await AppContainer.shared.gitProvider.pull(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in log(line) }
+                    let env = context.authEnv
+                    let provider = context.gitProvider
+                    remoteSession?.beginOperation()
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "pull-\(context.windowKeyScope)")
+                    AppContainer.shared.windowCoordinator.runTaskWithProgress(
+                        title: L("Git Pull", "Git 拉取"),
+                        repoPath: repoPath,
+                        remoteSession: remoteSession
+                    ) { log in
+                        try await provider.pull(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in log(line) }
                     }
+                    remoteSession?.endOperation()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: .command)
@@ -85,7 +102,7 @@ struct PullWindowView: View {
             .padding()
         }
         .task {
-            let gp = AppContainer.shared.gitProvider
+            let gp = context.gitProvider
             remotes = (try? await gp.listRemotes(repoPath: repoPath)) ?? []
             if let first = remotes.first { remoteName = first.name }
             if let refs = try? await gp.listReferences(repoPath: repoPath) {
@@ -100,6 +117,11 @@ struct PullWindowView: View {
 
 struct FetchWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var remotes: [GitRemote] = []
     @State private var remoteName: String = "origin"
@@ -109,6 +131,9 @@ struct FetchWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 Toggle(L("Fetch from all remotes", "从所有远程获取"), isOn: $fetchAll)
                 if !fetchAll {
@@ -124,23 +149,32 @@ struct FetchWindowView: View {
             Divider()
             HStack {
                 Button(L("Manage Remotes", "管理远程")) {
-                    AppContainer.shared.windowCoordinator.openRemotes(repoPath: repoPath)
+                    AppContainer.shared.windowCoordinator.openRemotes(repoPath: repoPath, remoteSession: remoteSession)
                 }
-                Button(L("Authentication", "身份验证")) {
-                    AppContainer.shared.windowCoordinator.openAuthConfig(for: repoPath)
+                if !context.isRemote {
+                    Button(L("Authentication", "身份验证")) {
+                        AppContainer.shared.windowCoordinator.openAuthConfig(for: repoPath)
+                    }
                 }
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "fetch-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "fetch-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Fetch", "获取")) {
                     let opts = GitFetchOptions(remote: remoteName, fetchAllRemotes: fetchAll, prune: prune, fetchTags: fetchTags)
-                    let env = AppContainer.shared.authEnv(for: repoPath)
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "fetch-\(repoPath)")
-                    AppContainer.shared.windowCoordinator.runTaskWithProgress(title: L("Git Fetch", "Git 获取"), repoPath: repoPath) { log in
-                        try await AppContainer.shared.gitProvider.fetch(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in log(line) }
+                    let env = context.authEnv
+                    let provider = context.gitProvider
+                    remoteSession?.beginOperation()
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "fetch-\(context.windowKeyScope)")
+                    AppContainer.shared.windowCoordinator.runTaskWithProgress(
+                        title: L("Git Fetch", "Git 获取"),
+                        repoPath: repoPath,
+                        remoteSession: remoteSession
+                    ) { log in
+                        try await provider.fetch(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in log(line) }
                     }
+                    remoteSession?.endOperation()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: .command)
@@ -148,7 +182,7 @@ struct FetchWindowView: View {
             .padding()
         }
         .task {
-            remotes = (try? await AppContainer.shared.gitProvider.listRemotes(repoPath: repoPath)) ?? []
+            remotes = (try? await context.gitProvider.listRemotes(repoPath: repoPath)) ?? []
             if let first = remotes.first { remoteName = first.name }
         }
     }
@@ -156,6 +190,11 @@ struct FetchWindowView: View {
 
 struct PushWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var remotes: [GitRemote] = []
     @State private var remoteName: String = "origin"
@@ -169,6 +208,9 @@ struct PushWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 Picker(L("Push to Remote:", "推送至远程："), selection: $remoteName) {
                     ForEach(remotes) { r in Text(r.name).tag(r.name) }
@@ -198,14 +240,16 @@ struct PushWindowView: View {
             Divider()
             HStack {
                 Button(L("Manage Remotes", "管理远程")) {
-                    AppContainer.shared.windowCoordinator.openRemotes(repoPath: repoPath)
+                    AppContainer.shared.windowCoordinator.openRemotes(repoPath: repoPath, remoteSession: remoteSession)
                 }
-                Button(L("Authentication", "身份验证")) {
-                    AppContainer.shared.windowCoordinator.openAuthConfig(for: repoPath)
+                if !context.isRemote {
+                    Button(L("Authentication", "身份验证")) {
+                        AppContainer.shared.windowCoordinator.openAuthConfig(for: repoPath)
+                    }
                 }
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "push-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "push-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Push", "推送")) {
@@ -218,11 +262,18 @@ struct PushWindowView: View {
                         force: force,
                         forceWithLease: forceWithLease
                     )
-                    let env = AppContainer.shared.authEnv(for: repoPath)
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "push-\(repoPath)")
-                    AppContainer.shared.windowCoordinator.runTaskWithProgress(title: L("Git Push", "Git 推送"), repoPath: repoPath) { log in
-                        try await AppContainer.shared.gitProvider.push(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in log(line) }
+                    let env = context.authEnv
+                    let provider = context.gitProvider
+                    remoteSession?.beginOperation()
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "push-\(context.windowKeyScope)")
+                    AppContainer.shared.windowCoordinator.runTaskWithProgress(
+                        title: L("Git Push", "Git 推送"),
+                        repoPath: repoPath,
+                        remoteSession: remoteSession
+                    ) { log in
+                        try await provider.push(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in log(line) }
                     }
+                    remoteSession?.endOperation()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: .command)
@@ -230,7 +281,7 @@ struct PushWindowView: View {
             .padding()
         }
         .task {
-            let gp = AppContainer.shared.gitProvider
+            let gp = context.gitProvider
             remotes = (try? await gp.listRemotes(repoPath: repoPath)) ?? []
             if let first = remotes.first { remoteName = first.name }
             if let refs = try? await gp.listReferences(repoPath: repoPath) {

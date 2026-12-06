@@ -26,7 +26,9 @@ final class AppContainer: ObservableObject {
     let updateController: AppUpdateController
     @Published private(set) var isFinderExtensionEnabled: Bool?
     @Published private(set) var statusSnapshots: [String: RepoStatusSnapshot] = [:]
+    @Published private(set) var refreshingRemoteKeys: Set<String> = []
     private(set) var askpassServer: AskpassIPCServer?
+    private var remoteSessionsByKey: [String: RemoteSession] = [:]
     private var extensionStatusCheckTask: Task<Bool, Never>?
     private var extensionStatusGeneration = 0
     private var statusObserver: NSObjectProtocol?
@@ -65,9 +67,9 @@ final class AppContainer: ObservableObject {
 
         var initialSnapshots: [String: RepoStatusSnapshot] = [:]
         for repo in repositoryManager.config.repositories {
-            let norm = PathUtils.normalize(repo.path)
-            if let snap = storage.loadStatusSnapshot(for: norm) {
-                initialSnapshots[norm] = snap
+            let key = repo.storageKey
+            if let snap = storage.loadStatusSnapshot(for: key) {
+                initialSnapshots[key] = snap
             }
         }
         self.statusSnapshots = initialSnapshots
@@ -111,6 +113,9 @@ final class AppContainer: ObservableObject {
     }
 
     func stopBackgroundServices() {
+        SSHConnectionPool.shared.closeAll()
+        remoteSessionsByKey.removeAll()
+
         updateController.stop()
         statusEngine.stop()
         if let obs = distributedStatusObserver {
@@ -121,28 +126,101 @@ final class AppContainer: ObservableObject {
         askpassServer = nil
     }
 
+    func remoteSession(for repo: RepositoryEntry) -> RemoteSession? {
+        guard let host = repo.remoteHost else { return nil }
+        let key = repo.storageKey
+        if let existing = remoteSessionsByKey[key],
+           existing.hostConfig == host,
+           existing.vcsType == repo.vcsType {
+            return existing
+        }
+        let session = RemoteSession(
+            hostConfig: host,
+            repoPath: repo.path,
+            vcsType: repo.vcsType,
+            preferencesProvider: { [storage = self.storage] in
+                storage.loadConfig().preferences
+            }
+        )
+        remoteSessionsByKey[key] = session
+        return session
+    }
+
+    func statusSnapshot(for repo: RepositoryEntry) -> RepoStatusSnapshot? {
+        statusSnapshots[repo.storageKey]
+    }
+
     func statusSnapshot(for repoPath: String) -> RepoStatusSnapshot? {
-        let norm = PathUtils.normalize(repoPath)
-        return statusSnapshots[norm]
+        let key = repoPath.contains("://") ? repoPath : PathUtils.normalize(repoPath)
+        return statusSnapshots[key]
     }
 
     func reloadStatusSnapshot(for repoPath: String?) {
         if let repoPath {
-            let norm = PathUtils.normalize(repoPath)
-            if let snap = storage.loadStatusSnapshot(for: norm) {
-                statusSnapshots[norm] = snap
+            let key = repoPath.contains("://") ? repoPath : PathUtils.normalize(repoPath)
+            if let snap = storage.loadStatusSnapshot(for: key) {
+                statusSnapshots[key] = snap
             } else {
-                statusSnapshots.removeValue(forKey: norm)
+                statusSnapshots.removeValue(forKey: key)
             }
         } else {
             var next: [String: RepoStatusSnapshot] = [:]
             for repo in repositoryManager.config.repositories {
-                let norm = PathUtils.normalize(repo.path)
-                if let snap = storage.loadStatusSnapshot(for: norm) {
-                    next[norm] = snap
+                let key = repo.storageKey
+                if let snap = storage.loadStatusSnapshot(for: key) {
+                    next[key] = snap
                 }
             }
             statusSnapshots = next
+        }
+    }
+
+    func refreshAllRemoteRepositoriesStatus() {
+        let remoteRepos = repositoryManager.config.repositories.filter { $0.isRemote }
+        for repo in remoteRepos {
+            refreshRemoteRepositoryStatus(repo: repo)
+        }
+    }
+
+    func refreshRemoteRepositoryStatus(repo: RepositoryEntry) {
+        guard let session = remoteSession(for: repo) else { return }
+        refreshRemoteRepositoryStatus(for: session)
+    }
+
+    func refreshRemoteRepositoryStatus(for session: RemoteSession) {
+        let key = session.storageKey
+        guard !refreshingRemoteKeys.contains(key) else { return }
+        refreshingRemoteKeys.insert(key)
+
+        Task {
+            defer {
+                self.refreshingRemoteKeys.remove(key)
+            }
+            do {
+                let options = VcsStatusOptions(includeIgnored: true, includeUntracked: true, includeLineStats: false)
+                let statusResult: VcsStatusResult
+                switch session.vcsType {
+                case .svn:
+                    statusResult = try await session.svnProvider.status(repoPath: session.repoPath, options: options)
+                case .git:
+                    statusResult = try await session.gitProvider.status(repoPath: session.repoPath, options: options)
+                }
+                session.markConnected()
+                let folderMap = GitParsers.buildFolderStatuses(from: statusResult.items)
+                let snapshot = RepoStatusSnapshot(
+                    repoPath: session.repoPath,
+                    vcsType: session.vcsType,
+                    branchName: statusResult.branchName,
+                    repoState: statusResult.repoState,
+                    updatedAt: Date(),
+                    fileStatuses: folderMap,
+                    remoteHost: session.hostConfig
+                )
+                try? self.storage.saveStatusSnapshot(snapshot)
+                self.statusSnapshots[key] = snapshot
+            } catch {
+                session.markDisconnected()
+            }
         }
     }
 
@@ -161,8 +239,10 @@ final class AppContainer: ObservableObject {
     func runSvnInteractive<T>(
         repoPath: String?,
         targetURL: String? = nil,
+        remoteSession: RemoteSession? = nil,
         _ operation: @escaping @Sendable ([String: String], SvnAuthOverrides) async throws -> T
     ) async throws -> T {
+        let activeSvnProvider = remoteSession?.svnProvider ?? svnProvider
         let validRepoPath: String? = repoPath.flatMap { raw in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return (!trimmed.isEmpty && !SvnURLHelper.isRemoteURL(trimmed)) ? trimmed : nil
@@ -175,7 +255,7 @@ final class AppContainer: ObservableObject {
 
         var localRepoURL: String?
         if let validRepoPath {
-            localRepoURL = (try? await svnProvider.info(target: validRepoPath, workingDirectory: validRepoPath))?.url
+            localRepoURL = (try? await activeSvnProvider.info(target: validRepoPath, workingDirectory: validRepoPath))?.url
             if effectiveURL == nil {
                 effectiveURL = localRepoURL
             }
@@ -183,6 +263,7 @@ final class AppContainer: ObservableObject {
 
         // Only bind credentials to validRepoPath if targetURL shares its host (or no separate targetURL host differs).
         let credentialRepoPath: String? = {
+            if remoteSession != nil { return nil }
             guard let validRepoPath else { return nil }
             guard let eff = effectiveURL,
                   let effHost = URL(string: eff)?.host?.lowercased(),
@@ -193,13 +274,15 @@ final class AppContainer: ObservableObject {
             return effHost == wcHost ? validRepoPath : nil
         }()
 
-        let env = authManager.svnEnvironment(for: credentialRepoPath)
+        let env = remoteSession != nil ? [:] : authManager.svnEnvironment(for: credentialRepoPath)
         var auth = authManager.svnAuthOverrides(for: credentialRepoPath, targetURL: effectiveURL)
 
         var attempts = 0
         while true {
             do {
-                return try await operation(env, auth)
+                let value = try await operation(env, auth)
+                remoteSession?.markConnected()
+                return value
             } catch let error as VcsError {
                 guard case .commandFailed(_, _, let stderr, let stdout) = error else {
                     throw error
@@ -216,7 +299,7 @@ final class AppContainer: ObservableObject {
                     let choice = promptSslCertificateDecision(detail: detail, host: hostKey)
                     switch choice {
                     case .acceptPermanently:
-                        if !hostKey.isEmpty {
+                        if !hostKey.isEmpty && remoteSession == nil {
                             authManager.trustSvnHostPermanently(hostKey)
                         }
                         auth.trustServerCertFailures = SvnAuthOverrides.allCertFailures
@@ -235,7 +318,7 @@ final class AppContainer: ObservableObject {
                     let req = AskpassIPCRequest(
                         kind: .credential,
                         prompt: realm ?? detail,
-                        repoPath: credentialRepoPath ?? "",
+                        repoPath: credentialRepoPath ?? remoteSession?.storageKey ?? "",
                         remoteHost: host,
                         protocolName: "svn",
                         defaultUsername: auth.username ?? ""

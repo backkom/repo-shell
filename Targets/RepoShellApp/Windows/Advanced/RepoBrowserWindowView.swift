@@ -4,6 +4,7 @@ import RepoShellVcs
 
 struct RepoBrowserWindowView: View {
     let repoPath: String
+    let remoteSession: RemoteSession?
 
     @State private var revision: String
     @State private var currentFolderPath: String = ""
@@ -14,18 +15,26 @@ struct RepoBrowserWindowView: View {
     @State private var isLoading = false
     @State private var reloadTask: Task<Void, Never>?
 
-    init(repoPath: String, initialRevision: String = "HEAD") {
+    init(repoPath: String, initialRevision: String = "HEAD", remoteSession: RemoteSession? = nil) {
         self.repoPath = repoPath
+        self.remoteSession = remoteSession
         _revision = State(initialValue: initialRevision)
+    }
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             HStack(spacing: 10) {
                 Text(L("Revision:", "版本："))
                     .font(.subheadline)
                     .foregroundColor(.secondary)
-                RefSelectionPicker(repoPath: repoPath, selectedRef: $revision, allowHEAD: true)
+                RefSelectionPicker(repoPath: repoPath, selectedRef: $revision, allowHEAD: true, remoteSession: remoteSession)
                     .frame(maxWidth: 320)
                     .onChange(of: revision) { _ in
                         folderCache = [:]
@@ -36,7 +45,7 @@ struct RepoBrowserWindowView: View {
 
                 Spacer()
                 Button(L("Export Revision…", "导出版本…")) {
-                    AppContainer.shared.windowCoordinator.dispatch(action: .export, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                    AppContainer.shared.windowCoordinator.dispatch(action: .export, repoPath: repoPath, targetDir: repoPath, selectedPaths: [], remoteSession: remoteSession)
                 }
                 Button {
                     folderCache = [:]
@@ -144,15 +153,22 @@ struct RepoBrowserWindowView: View {
                                             repoPath: repoPath,
                                             filePath: abs,
                                             revision: revision,
-                                            rightTitle: L("Working Tree", "工作区")
+                                            rightTitle: L("Working Tree", "工作区"),
+                                            remoteSession: remoteSession
                                         )
                                     }
                                     Button(L("Replace Working Copy File…", "替换工作目录中的项目…")) {
                                         let abs = PathUtils.normalize("\(repoPath)/\(entry.path)")
                                         if AlertHelper.confirm(title: L("Replace File", "替换文件"), message: entry.path) {
+                                            let gp = context.gitProvider
+                                            let ctx = context
                                             Task {
-                                                try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: entry.path, revision: revision, to: abs)
-                                                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                                                if ctx.isRemote {
+                                                    try? await gp.restoreFileFromRevision(repoPath: repoPath, path: entry.path, revision: revision)
+                                                } else {
+                                                    try? await gp.extractFile(repoPath: repoPath, path: entry.path, revision: revision, to: abs)
+                                                }
+                                                ctx.triggerLocalRefreshIfNeeded()
                                             }
                                         }
                                     }
@@ -160,12 +176,12 @@ struct RepoBrowserWindowView: View {
                                 }
                                 Button(L("Show Log", "显示日志")) {
                                     let abs = PathUtils.normalize("\(repoPath)/\(entry.path)")
-                                    AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [abs])
+                                    AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [abs], remoteSession: remoteSession)
                                 }
                                 if entry.kind == .blob {
                                     Button(L("Blame…", "追溯…")) {
                                         let abs = PathUtils.normalize("\(repoPath)/\(entry.path)")
-                                        AppContainer.shared.windowCoordinator.openBlameResult(repoPath: repoPath, filePath: abs, revision: revision, ignoreWhitespace: false, hideAuthorAndDate: false)
+                                        AppContainer.shared.windowCoordinator.openBlameResult(repoPath: repoPath, filePath: abs, revision: revision, ignoreWhitespace: false, hideAuthorAndDate: false, remoteSession: remoteSession)
                                     }
                                 }
                                 Button(L("Copy Path", "拷贝路径到剪贴板")) {
@@ -228,7 +244,7 @@ struct RepoBrowserWindowView: View {
 
     private func loadChildren(for path: String) async {
         let rev = revision.isEmpty ? "HEAD" : revision
-        let list = (try? await AppContainer.shared.gitProvider.listDirectory(repoPath: repoPath, path: path, revision: rev)) ?? []
+        let list = (try? await context.gitProvider.listDirectory(repoPath: repoPath, path: path, revision: rev)) ?? []
         let sorted = sortEntries(list)
         folderCache[path] = sorted.filter { $0.kind == .tree }
     }
@@ -242,7 +258,7 @@ struct RepoBrowserWindowView: View {
                 isLoading = false
             }
         }
-        let list = (try? await AppContainer.shared.gitProvider.listDirectory(repoPath: repoPath, path: targetFolder, revision: rev)) ?? []
+        let list = (try? await context.gitProvider.listDirectory(repoPath: repoPath, path: targetFolder, revision: rev)) ?? []
         let activeRev = revision.isEmpty ? "HEAD" : revision
         guard !Task.isCancelled, currentFolderPath == targetFolder, activeRev == rev else { return }
         let sorted = sortEntries(list)
@@ -259,10 +275,11 @@ struct RepoBrowserWindowView: View {
     }
 
     private func openFileInViewer(_ entry: VcsTreeEntry) {
+        let gp = context.gitProvider
         Task {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("\(revision.prefix(7))_\(entry.name)")
-            try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: entry.path, revision: revision, to: tmp.path)
+            try? await gp.extractFile(repoPath: repoPath, path: entry.path, revision: revision, to: tmp.path)
             NSWorkspace.shared.open(tmp)
         }
     }
@@ -271,8 +288,9 @@ struct RepoBrowserWindowView: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = entry.name
         if panel.runModal() == .OK, let dest = panel.url {
+            let gp = context.gitProvider
             Task {
-                try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: entry.path, revision: revision, to: dest.path)
+                try? await gp.extractFile(repoPath: repoPath, path: entry.path, revision: revision, to: dest.path)
             }
         }
     }

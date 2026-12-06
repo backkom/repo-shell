@@ -4,16 +4,20 @@ import RepoShellShared
 public final class GitProvider: VcsProvider, @unchecked Sendable {
     public let vcsType: VcsType = .git
     public let capabilities: VcsCapability = .gitDefault
+    public let backend: any GitExecutionBackend
+    public var isRemote: Bool { backend.isRemote }
 
-    private let preferencesProvider: @Sendable () -> AppPreferences
-    private let bundle: Bundle
-
-    public init(
+    public convenience init(
         preferencesProvider: @escaping @Sendable () -> AppPreferences = { SharedStorage.shared.loadConfig().preferences },
         bundle: Bundle = .main
     ) {
-        self.preferencesProvider = preferencesProvider
-        self.bundle = bundle
+        self.init(
+            backend: LocalGitExecutionBackend(preferencesProvider: preferencesProvider, bundle: bundle)
+        )
+    }
+
+    public init(backend: any GitExecutionBackend) {
+        self.backend = backend
     }
 
     // MARK: - Command Execution Core
@@ -26,23 +30,14 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
         checkExitCode: Bool = true,
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> ProcessOutput {
-        let resolved = try GitExecutableResolver.resolve(preferences: preferencesProvider(), bundle: bundle)
         var fullArgs = ["-c", "core.quotepath=false"]
         fullArgs.append(contentsOf: arguments)
 
-        var mergedEnv = resolved.extraEnvironment
-        mergedEnv["GIT_TERMINAL_PROMPT"] = "0"
-        for (k, v) in extraEnv {
-            mergedEnv[k] = v
-        }
-
-        let workDir = repoPath.map { URL(fileURLWithPath: PathUtils.normalize($0)) }
-        let output = try await ProcessRunner.run(
-            executableURL: resolved.executableURL,
+        let output = try await backend.runGit(
+            repoPath: repoPath,
             arguments: fullArgs,
-            workingDirectory: workDir,
-            environment: mergedEnv,
-            standardInputData: standardInput,
+            extraEnv: extraEnv,
+            standardInput: standardInput,
             onOutputLine: onOutputLine
         )
 
@@ -141,16 +136,21 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
     // MARK: - Detection & State
 
     public func detectRepositoryRoot(for path: String) async -> String? {
-        let fm = FileManager.default
-        var current = URL(fileURLWithPath: PathUtils.normalize(path))
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: current.path, isDirectory: &isDir), !isDir.boolValue {
-            current = current.deletingLastPathComponent()
+        let normPath = PathUtils.normalize(path)
+        var targetDir = normPath
+        if !backend.isRemote {
+            let fm = FileManager.default
+            var current = URL(fileURLWithPath: normPath)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: current.path, isDirectory: &isDir), !isDir.boolValue {
+                current = current.deletingLastPathComponent()
+            }
+            guard fm.fileExists(atPath: current.path) else { return nil }
+            targetDir = current.path
         }
-        guard fm.fileExists(atPath: current.path) else { return nil }
 
         if let out = try? await runGit(
-            repoPath: current.path,
+            repoPath: targetDir,
             arguments: ["rev-parse", "--show-toplevel"],
             checkExitCode: true
         ) {
@@ -162,48 +162,16 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
         return nil
     }
 
+    public func detectRepoStateAsync(repoPath: String) async -> VcsRepoState {
+        await backend.detectRepoState(repoPath: repoPath)
+    }
+
     public func detectRepoState(repoPath: String) -> VcsRepoState {
-        let gitDir = resolveGitDirectory(repoPath: repoPath)
-        let fm = FileManager.default
-        if fm.fileExists(atPath: gitDir.appendingPathComponent("MERGE_HEAD").path) {
-            return .merging
-        }
-        if fm.fileExists(atPath: gitDir.appendingPathComponent("rebase-merge").path)
-            || fm.fileExists(atPath: gitDir.appendingPathComponent("rebase-apply").path) {
-            return .rebasing
-        }
-        if fm.fileExists(atPath: gitDir.appendingPathComponent("CHERRY_PICK_HEAD").path) {
-            return .cherryPicking
-        }
-        if fm.fileExists(atPath: gitDir.appendingPathComponent("REVERT_HEAD").path) {
-            return .reverting
-        }
-        if fm.fileExists(atPath: gitDir.appendingPathComponent("BISECT_LOG").path) {
-            return .bisecting
-        }
-        return .normal
+        LocalGitExecutionBackend.detectLocalRepoState(repoPath: repoPath)
     }
 
     public func resolveGitDirectory(repoPath: String) -> URL {
-        let norm = PathUtils.normalize(repoPath)
-        let dotGit = URL(fileURLWithPath: norm).appendingPathComponent(".git")
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDir) {
-            if isDir.boolValue {
-                return dotGit
-            }
-            // Worktree or submodule: `.git` is a file containing `gitdir: <path>`
-            if let text = try? String(contentsOf: dotGit, encoding: .utf8),
-               let line = text.components(separatedBy: .newlines).first(where: { $0.hasPrefix("gitdir:") }) {
-                let rawTarget = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
-                if rawTarget.hasPrefix("/") {
-                    return URL(fileURLWithPath: rawTarget)
-                } else {
-                    return URL(fileURLWithPath: norm).appendingPathComponent(rawTarget).standardizedFileURL
-                }
-            }
-        }
-        return dotGit
+        LocalGitExecutionBackend.resolveLocalGitDirectory(repoPath: repoPath)
     }
 
     // MARK: - Status
@@ -233,16 +201,16 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
             }
         }
 
-        let fm = FileManager.default
+        let stats = await backend.statFiles(paths: parsed.entries.map(\.absolutePath))
         parsed.entries = parsed.entries.map { item in
             var copy = item
             if let stat = lineStats[item.relativePath] {
                 copy.additions = stat.0
                 copy.deletions = stat.1
             }
-            if let attrs = try? fm.attributesOfItem(atPath: item.absolutePath) {
-                copy.fileSize = attrs[.size] as? Int64
-                copy.modificationDate = attrs[.modificationDate] as? Date
+            if let st = stats[item.absolutePath], st.exists {
+                copy.fileSize = st.fileSize
+                copy.modificationDate = st.modificationDate
             }
             return copy
         }
@@ -253,7 +221,7 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
             upstreamBranch: parsed.upstream,
             aheadCount: parsed.ahead,
             behindCount: parsed.behind,
-            repoState: detectRepoState(repoPath: repoPath),
+            repoState: await detectRepoStateAsync(repoPath: repoPath),
             items: parsed.entries
         )
     }
@@ -261,7 +229,9 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
     // MARK: - Init & Clone
 
     public func initRepository(at path: String, bare: Bool = false) async throws -> VcsCommandResult {
-        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        if !backend.isRemote {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
         var args = ["init"]
         if bare { args.append("--bare") }
         let out = try await runGit(repoPath: path, arguments: args)
@@ -286,7 +256,9 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
         args.append(options.destinationPath)
 
         let parentDir = URL(fileURLWithPath: options.destinationPath).deletingLastPathComponent().path
-        try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+        if !backend.isRemote {
+            try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+        }
         let out = try await runNetworkGit(
             repoPath: parentDir,
             arguments: args,
@@ -368,11 +340,8 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
             combinedStdout += out.stdoutString
         }
         if !untrackedToDelete.isEmpty {
-            let fm = FileManager.default
-            for rel in untrackedToDelete {
-                let full = PathUtils.normalize("\(repoPath)/\(rel)")
-                try? fm.removeItem(atPath: full)
-            }
+            let fullPaths = untrackedToDelete.map { PathUtils.normalize("\(repoPath)/\($0)") }
+            try? await backend.deleteFiles(paths: fullPaths, insideRepo: repoPath, useTrash: false)
         }
         if !trackedRels.isEmpty {
             // Unstage first if staged, then checkout HEAD
@@ -806,12 +775,28 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
         if asZip {
             let parent = URL(fileURLWithPath: destinationPath).deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            let out = try await runGit(repoPath: repoPath, arguments: ["archive", "--format=zip", "--output=\(destinationPath)", revision])
-            return VcsCommandResult(command: "git archive --format=zip", exitCode: out.exitCode, stdout: out.stdoutString, stderr: out.stderrString)
+            if backend.isRemote {
+                let out = try await runGit(repoPath: repoPath, arguments: ["archive", "--format=zip", revision])
+                try out.stdoutData.write(to: URL(fileURLWithPath: destinationPath), options: .atomic)
+                return VcsCommandResult(
+                    command: "git archive --format=zip",
+                    exitCode: out.exitCode,
+                    stdout: "Exported \(revision) to \(destinationPath)",
+                    stderr: out.stderrString
+                )
+            } else {
+                let out = try await runGit(repoPath: repoPath, arguments: ["archive", "--format=zip", "--output=\(destinationPath)", revision])
+                return VcsCommandResult(command: "git archive --format=zip", exitCode: out.exitCode, stdout: out.stdoutString, stderr: out.stderrString)
+            }
         } else {
             let tempZip = FileManager.default.temporaryDirectory.appendingPathComponent("reposhell-export-\(UUID().uuidString).zip")
             defer { try? FileManager.default.removeItem(at: tempZip) }
-            _ = try await runGit(repoPath: repoPath, arguments: ["archive", "--format=zip", "--output=\(tempZip.path)", revision])
+            if backend.isRemote {
+                let out = try await runGit(repoPath: repoPath, arguments: ["archive", "--format=zip", revision])
+                try out.stdoutData.write(to: tempZip, options: .atomic)
+            } else {
+                _ = try await runGit(repoPath: repoPath, arguments: ["archive", "--format=zip", "--output=\(tempZip.path)", revision])
+            }
             try FileManager.default.createDirectory(atPath: destinationPath, withIntermediateDirectories: true)
             let unzip = try await ProcessRunner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/unzip"),
@@ -975,7 +960,8 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
 
     public func listSubmodules(repoPath: String) async throws -> [GitSubmodule] {
         let gitmodulesURL = URL(fileURLWithPath: PathUtils.normalize(repoPath)).appendingPathComponent(".gitmodules")
-        guard FileManager.default.fileExists(atPath: gitmodulesURL.path) else {
+        let existsMap = await backend.fileExists(paths: [gitmodulesURL.path])
+        guard existsMap[gitmodulesURL.path] == true else {
             return []
         }
 
@@ -1080,13 +1066,44 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
         return VcsCommandResult(command: "update submodule config", exitCode: out.exitCode, stdout: out.stdoutString, stderr: out.stderrString)
     }
 
-    // MARK: - Ignore & Global Git Config Helpers
+    // MARK: - Ignore, Working File & Global Git Config Helpers
 
     public func appendToGitIgnore(repoPath: String, patterns: [String]) throws {
         let ignoreURL = URL(fileURLWithPath: PathUtils.normalize(repoPath)).appendingPathComponent(".gitignore")
-        var existing = (try? String(contentsOf: ignoreURL, encoding: .utf8)) ?? ""
-        var existingLines = Set(existing.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) })
+        let existing = (try? String(contentsOf: ignoreURL, encoding: .utf8)) ?? ""
+        guard let updated = Self.mergeGitIgnoreContent(existing, patterns: patterns) else { return }
+        try updated.write(to: ignoreURL, atomically: true, encoding: .utf8)
+    }
 
+    public func appendToGitIgnoreAsync(repoPath: String, patterns: [String]) async throws {
+        let ignorePath = URL(fileURLWithPath: PathUtils.normalize(repoPath)).appendingPathComponent(".gitignore").path
+        let existingData = try await backend.readFile(path: ignorePath, maxBytes: 2 * 1024 * 1024)
+        let existing = existingData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        guard let updated = Self.mergeGitIgnoreContent(existing, patterns: patterns) else { return }
+        try await backend.writeFile(path: ignorePath, data: Data(updated.utf8))
+    }
+
+    public func restoreFileFromRevision(repoPath: String, path: String, revision: String) async throws {
+        let rel = PathUtils.relativePath(of: path, inside: repoPath) ?? path
+        let out = try await runGit(repoPath: repoPath, arguments: ["show", "\(revision):\(rel)"])
+        let abs = PathUtils.normalize("\(repoPath)/\(rel)")
+        try await backend.writeFile(path: abs, data: out.stdoutData)
+    }
+
+    public func readWorkingFile(path: String, maxBytes: Int = 32 * 1024 * 1024) async throws -> Data? {
+        try await backend.readFile(path: path, maxBytes: maxBytes)
+    }
+
+    public func writeWorkingFile(path: String, data: Data) async throws {
+        try await backend.writeFile(path: path, data: data)
+    }
+
+    public func deleteWorkingFiles(paths: [String], insideRepo repoPath: String, useTrash: Bool) async throws {
+        try await backend.deleteFiles(paths: paths, insideRepo: repoPath, useTrash: useTrash)
+    }
+
+    private static func mergeGitIgnoreContent(_ existing: String, patterns: [String]) -> String? {
+        var existingLines = Set(existing.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) })
         var toAppend: [String] = []
         for pattern in patterns {
             let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1095,12 +1112,13 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
                 existingLines.insert(trimmed)
             }
         }
-        guard !toAppend.isEmpty else { return }
-        if !existing.isEmpty && !existing.hasSuffix("\n") {
-            existing += "\n"
+        guard !toAppend.isEmpty else { return nil }
+        var result = existing
+        if !result.isEmpty && !result.hasSuffix("\n") {
+            result += "\n"
         }
-        existing += toAppend.joined(separator: "\n") + "\n"
-        try existing.write(to: ignoreURL, atomically: true, encoding: .utf8)
+        result += toAppend.joined(separator: "\n") + "\n"
+        return result
     }
 
     public func getGlobalConfigValue(key: String) async -> String {

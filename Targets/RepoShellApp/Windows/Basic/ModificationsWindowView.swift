@@ -4,6 +4,11 @@ import RepoShellVcs
 
 struct ModificationsWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var items: [VcsStatusItem] = []
     @State private var branchName: String = ""
@@ -58,6 +63,10 @@ struct ModificationsWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
+
             HStack(spacing: 10) {
                 Label(branchName.isEmpty ? "HEAD" : branchName, systemImage: "arrow.triangle.branch")
                     .font(.headline)
@@ -107,18 +116,37 @@ struct ModificationsWindowView: View {
                 Spacer()
                 Button(L("Commit…", "提交…")) {
                     let selectedAbs = items.filter { selection.contains($0.relativePath) }.map { $0.absolutePath }
-                    AppContainer.shared.windowCoordinator.dispatch(action: .gitCommit, repoPath: repoPath, targetDir: repoPath, selectedPaths: selectedAbs)
+                    AppContainer.shared.windowCoordinator.dispatch(
+                        action: .gitCommit,
+                        repoPath: repoPath,
+                        targetDir: repoPath,
+                        selectedPaths: selectedAbs,
+                        remoteSession: remoteSession
+                    )
                 }
                 Button(L("Stash…", "储藏…")) {
                     let selectedAbs = items.filter { selection.contains($0.relativePath) }.map { $0.absolutePath }
-                    AppContainer.shared.windowCoordinator.dispatch(action: .stashPush, repoPath: repoPath, targetDir: repoPath, selectedPaths: selectedAbs)
+                    AppContainer.shared.windowCoordinator.dispatch(
+                        action: .stashPush,
+                        repoPath: repoPath,
+                        targetDir: repoPath,
+                        selectedPaths: selectedAbs,
+                        remoteSession: remoteSession
+                    )
                 }
                 if selection.count == 2 {
                     Button(L("Compare Two Files", "比较两个文件")) {
                         let arr = Array(selection)
                         let p1 = PathUtils.normalize("\(repoPath)/\(arr[0])")
                         let p2 = PathUtils.normalize("\(repoPath)/\(arr[1])")
-                        AppContainer.shared.windowCoordinator.launchDiffFiles(leftPath: p1, rightPath: p2, leftTitle: arr[0], rightTitle: arr[1])
+                        AppContainer.shared.windowCoordinator.compareTwoWorkingFiles(
+                            repoPath: repoPath,
+                            leftPath: p1,
+                            rightPath: p2,
+                            leftTitle: arr[0],
+                            rightTitle: arr[1],
+                            remoteSession: remoteSession
+                        )
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -145,15 +173,21 @@ struct ModificationsWindowView: View {
                     changelists: [],
                     showsCheckboxes: false,
                     showsStagedAndSizeColumns: true,
+                    isRemote: context.isRemote,
                     onDoubleClick: { row in
                         if row.status == .untracked {
-                            NSWorkspace.shared.open(URL(fileURLWithPath: row.absolutePath))
+                            AppContainer.shared.windowCoordinator.openWorkingFile(
+                                repoPath: repoPath,
+                                filePath: row.absolutePath,
+                                remoteSession: remoteSession
+                            )
                         } else {
                             AppContainer.shared.windowCoordinator.openDiffWithRevision(
                                 repoPath: repoPath,
                                 filePath: row.absolutePath,
                                 revision: "HEAD",
-                                rightTitle: L("Working Tree", "工作区")
+                                rightTitle: L("Working Tree", "工作区"),
+                                remoteSession: remoteSession
                             )
                         }
                     },
@@ -179,7 +213,7 @@ struct ModificationsWindowView: View {
                         .foregroundColor(.secondary)
                 }
                 Button(L("Close", "关闭")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "modifications-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "modifications-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
             }
@@ -207,21 +241,42 @@ struct ModificationsWindowView: View {
         switch action {
         case .diff(let row):
             if row.status == .untracked {
-                NSWorkspace.shared.open(URL(fileURLWithPath: row.absolutePath))
+                AppContainer.shared.windowCoordinator.openWorkingFile(
+                    repoPath: repoPath,
+                    filePath: row.absolutePath,
+                    remoteSession: remoteSession
+                )
             } else {
                 AppContainer.shared.windowCoordinator.openDiffWithRevision(
                     repoPath: repoPath,
                     filePath: row.absolutePath,
                     revision: "HEAD",
-                    rightTitle: L("Working Tree", "工作区")
+                    rightTitle: L("Working Tree", "工作区"),
+                    remoteSession: remoteSession
                 )
             }
         case .diffPrevious(let row):
-            AppContainer.shared.windowCoordinator.openDiffPreviousVersion(repoPath: repoPath, filePath: row.absolutePath)
+            AppContainer.shared.windowCoordinator.openDiffPreviousVersion(
+                repoPath: repoPath,
+                filePath: row.absolutePath,
+                remoteSession: remoteSession
+            )
         case .showLog(let row):
-            AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .showLog,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: [row.absolutePath],
+                remoteSession: remoteSession
+            )
         case .blame(let row):
-            AppContainer.shared.windowCoordinator.dispatch(action: .blame, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .blame,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: [row.absolutePath],
+                remoteSession: remoteSession
+            )
         case .update:
             break
         case .add(let rows):
@@ -230,7 +285,7 @@ struct ModificationsWindowView: View {
             guard !targets.isEmpty else { return }
             Task {
                 do {
-                    _ = try await AppContainer.shared.gitProvider.add(repoPath: repoPath, paths: targets)
+                    _ = try await context.gitProvider.add(repoPath: repoPath, paths: targets)
                 } catch {
                     AlertHelper.showError(error)
                     return
@@ -247,7 +302,7 @@ struct ModificationsWindowView: View {
                     }
                 }
                 items = nextItems
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                context.triggerLocalRefreshIfNeeded()
                 await reload()
             }
         case .revert(let rows):
@@ -258,8 +313,8 @@ struct ModificationsWindowView: View {
             let msg = rows.count == 1 ? rows[0].relativePath : String(format: L("Revert %d selected files?", "确定复原所选 %d 个文件？"), targets.count)
             if AlertHelper.confirm(title: L("Revert", "复原"), message: msg) {
                 Task {
-                    _ = try? await AppContainer.shared.gitProvider.revert(repoPath: repoPath, paths: targets)
-                    AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                    _ = try? await context.gitProvider.revert(repoPath: repoPath, paths: targets)
+                    context.triggerLocalRefreshIfNeeded()
                     await reload()
                 }
             }
@@ -267,20 +322,32 @@ struct ModificationsWindowView: View {
             CommitFileDeletionHelper.confirmAndDelete(
                 rows: rows,
                 repoPath: repoPath,
-                vcsType: .git
+                vcsType: .git,
+                remoteSession: remoteSession
             ) {
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                context.triggerLocalRefreshIfNeeded()
                 await reload()
             }
         case .addToIgnore(let rows):
-            AppContainer.shared.windowCoordinator.dispatch(action: .addToIgnore, repoPath: repoPath, targetDir: repoPath, selectedPaths: rows.map(\.absolutePath))
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .addToIgnore,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: rows.map(\.absolutePath),
+                remoteSession: remoteSession
+            )
         case .hideFiles:
             break
         case .moveToChangelist:
             break
         case .openFile(let row):
-            NSWorkspace.shared.open(URL(fileURLWithPath: row.absolutePath))
+            AppContainer.shared.windowCoordinator.openWorkingFile(
+                repoPath: repoPath,
+                filePath: row.absolutePath,
+                remoteSession: remoteSession
+            )
         case .revealInFinder(let rows):
+            guard !context.isRemote else { return }
             NSWorkspace.shared.activateFileViewerSelecting(rows.map { URL(fileURLWithPath: $0.absolutePath) })
         case .copyPaths(let rows):
             NSPasteboard.general.clearContents()
@@ -292,7 +359,7 @@ struct ModificationsWindowView: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            let res = try await AppContainer.shared.gitProvider.status(
+            let res = try await context.gitProvider.status(
                 repoPath: repoPath,
                 options: VcsStatusOptions(includeIgnored: true, includeUntracked: true, includeLineStats: true)
             )

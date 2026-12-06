@@ -75,6 +75,91 @@ public struct RepoAuthConfig: Codable, Equatable, Sendable {
     }
 }
 
+public struct SSHHostConfig: Codable, Equatable, Hashable, Sendable {
+    public var host: String
+    public var user: String
+    public var port: Int?
+    public var identityFile: String
+
+    enum CodingKeys: String, CodingKey {
+        case host
+        case user
+        case port
+        case identityFile
+    }
+
+    public init(
+        host: String,
+        user: String = "",
+        port: Int? = nil,
+        identityFile: String = ""
+    ) {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedHost = trimmedHost
+        var resolvedUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedPort = port
+
+        if resolvedUser.isEmpty, let atIdx = resolvedHost.firstIndex(of: "@") {
+            let u = String(resolvedHost[..<atIdx]).trimmingCharacters(in: .whitespaces)
+            let h = String(resolvedHost[resolvedHost.index(after: atIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !u.isEmpty && !h.isEmpty {
+                resolvedUser = u
+                resolvedHost = h
+            }
+        }
+
+        if resolvedPort == nil,
+           resolvedHost.filter({ $0 == ":" }).count == 1,
+           let colonIdx = resolvedHost.lastIndex(of: ":") {
+            let hostPart = String(resolvedHost[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let portPart = String(resolvedHost[resolvedHost.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !hostPart.isEmpty, let parsed = Int(portPart), (1...65535).contains(parsed) {
+                resolvedHost = hostPart
+                resolvedPort = parsed
+            }
+        }
+
+        self.host = resolvedHost
+        self.user = resolvedUser
+        if let resolvedPort, (1...65535).contains(resolvedPort) {
+            self.port = resolvedPort
+        } else {
+            self.port = nil
+        }
+        self.identityFile = identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let host = try c.decode(String.self, forKey: .host)
+        let user = try c.decodeIfPresent(String.self, forKey: .user) ?? ""
+        let port = try c.decodeIfPresent(Int.self, forKey: .port)
+        let identityFile = try c.decodeIfPresent(String.self, forKey: .identityFile) ?? ""
+        self.init(host: host, user: user, port: port, identityFile: identityFile)
+    }
+
+    public var sshDestination: String {
+        user.isEmpty ? host : "\(user)@\(host)"
+    }
+
+    public var displayLabel: String {
+        if let port, port != 22 {
+            return "\(sshDestination):\(port)"
+        }
+        return sshDestination
+    }
+
+    public var normalizedKey: String {
+        let h = host.lowercased()
+        let u = user.lowercased()
+        let base = u.isEmpty ? h : "\(u)@\(h)"
+        if let port, port != 22 {
+            return "\(base):\(port)"
+        }
+        return base
+    }
+}
+
 public struct RepositoryEntry: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var path: String
@@ -83,7 +168,17 @@ public struct RepositoryEntry: Codable, Identifiable, Equatable, Sendable {
     public var isAutoDiscovered: Bool
     public var parentRootPath: String?
     public var authConfig: RepoAuthConfig
-    public var isStarred: Bool
+    public var starCount: Int
+    public var remoteHost: SSHHostConfig?
+
+    public var isStarred: Bool {
+        get { starCount > 0 }
+        set { starCount = newValue ? max(starCount, 1) : 0 }
+    }
+
+    public static func clampStarCount(_ value: Int) -> Int {
+        min(max(value, 0), 3)
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -94,6 +189,8 @@ public struct RepositoryEntry: Codable, Identifiable, Equatable, Sendable {
         case parentRootPath
         case authConfig
         case isStarred
+        case starCount
+        case remoteHost
     }
 
     public init(
@@ -104,43 +201,90 @@ public struct RepositoryEntry: Codable, Identifiable, Equatable, Sendable {
         isAutoDiscovered: Bool = false,
         parentRootPath: String? = nil,
         authConfig: RepoAuthConfig = RepoAuthConfig(),
-        isStarred: Bool = false
+        isStarred: Bool = false,
+        starCount: Int? = nil,
+        remoteHost: SSHHostConfig? = nil
     ) {
-        let norm = PathUtils.normalize(path)
+        let norm = remoteHost != nil ? PathUtils.normalizeRemotePath(path) : PathUtils.normalize(path)
         self.id = id
         self.path = norm
         self.name = name ?? URL(fileURLWithPath: norm).lastPathComponent
         self.vcsType = vcsType
         self.isAutoDiscovered = isAutoDiscovered
-        self.parentRootPath = parentRootPath.map { PathUtils.normalize($0) }
+        self.parentRootPath = parentRootPath.map {
+            remoteHost != nil ? PathUtils.normalizeRemotePath($0) : PathUtils.normalize($0)
+        }
         self.authConfig = authConfig
-        self.isStarred = isStarred
+        self.starCount = Self.clampStarCount(starCount ?? (isStarred ? 1 : 0))
+        self.remoteHost = remoteHost
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let decodedRemoteHost = try c.decodeIfPresent(SSHHostConfig.self, forKey: .remoteHost)
+        self.remoteHost = decodedRemoteHost
         let rawPath = try c.decode(String.self, forKey: .path)
-        let norm = PathUtils.normalize(rawPath)
+        let norm = decodedRemoteHost != nil ? PathUtils.normalizeRemotePath(rawPath) : PathUtils.normalize(rawPath)
         self.path = norm
         self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? URL(fileURLWithPath: norm).lastPathComponent
         self.vcsType = try c.decodeIfPresent(VcsType.self, forKey: .vcsType) ?? .git
         self.isAutoDiscovered = try c.decodeIfPresent(Bool.self, forKey: .isAutoDiscovered) ?? false
-        self.parentRootPath = try c.decodeIfPresent(String.self, forKey: .parentRootPath)
+        let rawParent = try c.decodeIfPresent(String.self, forKey: .parentRootPath)
+        self.parentRootPath = rawParent.map {
+            decodedRemoteHost != nil ? PathUtils.normalizeRemotePath($0) : PathUtils.normalize($0)
+        }
         self.authConfig = try c.decodeIfPresent(RepoAuthConfig.self, forKey: .authConfig) ?? RepoAuthConfig()
-        self.isStarred = try c.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
+        if let decodedStarCount = try c.decodeIfPresent(Int.self, forKey: .starCount) {
+            self.starCount = Self.clampStarCount(decodedStarCount)
+        } else {
+            let legacyStarred = try c.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
+            self.starCount = legacyStarred ? 1 : 0
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(path, forKey: .path)
+        try c.encode(name, forKey: .name)
+        try c.encode(vcsType, forKey: .vcsType)
+        try c.encode(isAutoDiscovered, forKey: .isAutoDiscovered)
+        try c.encodeIfPresent(parentRootPath, forKey: .parentRootPath)
+        try c.encode(authConfig, forKey: .authConfig)
+        try c.encode(starCount > 0, forKey: .isStarred)
+        try c.encode(starCount, forKey: .starCount)
+        try c.encodeIfPresent(remoteHost, forKey: .remoteHost)
+    }
+
+    public var isRemote: Bool {
+        remoteHost != nil
+    }
+
+    public var storageKey: String {
+        if let remoteHost {
+            return "ssh://\(remoteHost.normalizedKey)\(path)"
+        }
+        return path
+    }
+
+    public var displayPath: String {
+        if let remoteHost {
+            return "\(remoteHost.displayLabel):\(path)"
+        }
+        return path
     }
 
     public static func sortedForDisplay(_ repos: [RepositoryEntry]) -> [RepositoryEntry] {
         repos.sorted { lhs, rhs in
-            if lhs.isStarred != rhs.isStarred {
-                return lhs.isStarred
+            if lhs.starCount != rhs.starCount {
+                return lhs.starCount > rhs.starCount
             }
             let nameCmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
             if nameCmp != .orderedSame {
                 return nameCmp == .orderedAscending
             }
-            return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
+            return lhs.storageKey.localizedStandardCompare(rhs.storageKey) == .orderedAscending
         }
     }
 }
@@ -150,17 +294,56 @@ public struct WorkspaceScanRoot: Codable, Identifiable, Equatable, Sendable {
     public var path: String
     public var maxDepth: Int
     public var enabled: Bool
+    public var remoteHost: SSHHostConfig?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case path
+        case maxDepth
+        case enabled
+        case remoteHost
+    }
 
     public init(
         id: UUID = UUID(),
         path: String,
         maxDepth: Int = 3,
-        enabled: Bool = true
+        enabled: Bool = true,
+        remoteHost: SSHHostConfig? = nil
     ) {
         self.id = id
-        self.path = PathUtils.normalize(path)
+        self.path = remoteHost != nil ? PathUtils.normalizeRemotePath(path) : PathUtils.normalize(path)
         self.maxDepth = max(1, min(maxDepth, 8))
         self.enabled = enabled
+        self.remoteHost = remoteHost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let path = try c.decode(String.self, forKey: .path)
+        let maxDepth = try c.decodeIfPresent(Int.self, forKey: .maxDepth) ?? 3
+        let enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        let remoteHost = try c.decodeIfPresent(SSHHostConfig.self, forKey: .remoteHost)
+        self.init(id: id, path: path, maxDepth: maxDepth, enabled: enabled, remoteHost: remoteHost)
+    }
+
+    public var isRemote: Bool {
+        remoteHost != nil
+    }
+
+    public var storageKey: String {
+        if let remoteHost {
+            return "ssh://\(remoteHost.normalizedKey)\(path)"
+        }
+        return path
+    }
+
+    public var displayLabel: String {
+        if let remoteHost {
+            return "\(remoteHost.displayLabel):\(path)"
+        }
+        return path
     }
 }
 
@@ -416,13 +599,17 @@ public struct SharedConfig: Codable, Equatable, Sendable {
 
     public func matchingRepository(for path: String) -> RepositoryEntry? {
         let norm = PathUtils.normalize(path)
-        if excludedPaths.contains(where: { PathUtils.isPath(norm, insideOrEqualTo: $0) }) {
+        if excludedPaths.contains(where: { !$0.contains("://") && PathUtils.isPath(norm, insideOrEqualTo: $0) }) {
             return nil
         }
-        // Pick deepest matching repository root (supports nested submodules)
+        // Pick deepest matching local repository root (supports nested submodules)
         return repositories
-            .filter { PathUtils.isPath(norm, insideOrEqualTo: $0.path) }
+            .filter { !$0.isRemote && PathUtils.isPath(norm, insideOrEqualTo: $0.path) }
             .max(by: { $0.path.count < $1.path.count })
+    }
+
+    public func matchingRepository(forStorageKey key: String) -> RepositoryEntry? {
+        repositories.first { $0.storageKey == key }
     }
 }
 
@@ -434,6 +621,17 @@ public struct RepoStatusSnapshot: Codable, Equatable, Sendable {
     public var updatedAt: Date
     /// Keys are repo-relative paths (`""` represents the repo root folder itself). Only non-normal entries are stored.
     public var fileStatuses: [String: VcsFileStatus]
+    public var remoteHost: SSHHostConfig?
+
+    enum CodingKeys: String, CodingKey {
+        case repoPath
+        case vcsType
+        case branchName
+        case repoState
+        case updatedAt
+        case fileStatuses
+        case remoteHost
+    }
 
     public init(
         repoPath: String,
@@ -441,14 +639,37 @@ public struct RepoStatusSnapshot: Codable, Equatable, Sendable {
         branchName: String = "",
         repoState: VcsRepoState = .normal,
         updatedAt: Date = Date(),
-        fileStatuses: [String: VcsFileStatus] = [:]
+        fileStatuses: [String: VcsFileStatus] = [:],
+        remoteHost: SSHHostConfig? = nil
     ) {
-        self.repoPath = PathUtils.normalize(repoPath)
+        self.repoPath = remoteHost != nil ? PathUtils.normalizeRemotePath(repoPath) : PathUtils.normalize(repoPath)
         self.vcsType = vcsType
         self.branchName = branchName
         self.repoState = repoState
         self.updatedAt = updatedAt
         self.fileStatuses = fileStatuses
+        self.remoteHost = remoteHost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedRemoteHost = try c.decodeIfPresent(SSHHostConfig.self, forKey: .remoteHost)
+        let rawRepoPath = try c.decode(String.self, forKey: .repoPath)
+        let normRepoPath = decodedRemoteHost != nil ? PathUtils.normalizeRemotePath(rawRepoPath) : PathUtils.normalize(rawRepoPath)
+        self.repoPath = normRepoPath
+        self.vcsType = try c.decodeIfPresent(VcsType.self, forKey: .vcsType) ?? .git
+        self.branchName = try c.decodeIfPresent(String.self, forKey: .branchName) ?? ""
+        self.repoState = try c.decodeIfPresent(VcsRepoState.self, forKey: .repoState) ?? .normal
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.fileStatuses = try c.decodeIfPresent([String: VcsFileStatus].self, forKey: .fileStatuses) ?? [:]
+        self.remoteHost = decodedRemoteHost
+    }
+
+    public var storageKey: String {
+        if let remoteHost {
+            return "ssh://\(remoteHost.normalizedKey)\(repoPath)"
+        }
+        return repoPath
     }
 
     public func status(forAbsolutePath path: String) -> VcsFileStatus {

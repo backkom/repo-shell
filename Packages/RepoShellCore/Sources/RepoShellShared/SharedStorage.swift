@@ -189,7 +189,7 @@ public final class SharedStorage: @unchecked Sendable {
     }
 
     public func saveStatusSnapshot(_ snapshot: RepoStatusSnapshot) throws {
-        let url = cacheFileURL(for: snapshot.repoPath)
+        let url = cacheFileURL(for: snapshot.storageKey)
         try queue.sync(flags: .barrier) {
             try writeAtomic(snapshot, to: url)
         }

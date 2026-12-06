@@ -99,9 +99,59 @@ public enum PathUtils {
         return result
     }
 
+    public static func normalizeRemotePath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        var collapsed = ""
+        collapsed.reserveCapacity(trimmed.count)
+        var previousWasSlash = false
+        for ch in trimmed {
+            if ch == "/" {
+                if !previousWasSlash {
+                    collapsed.append(ch)
+                }
+                previousWasSlash = true
+            } else {
+                collapsed.append(ch)
+                previousWasSlash = false
+            }
+        }
+
+        let hasLeadingSlash = collapsed.hasPrefix("/")
+        let hasTildePrefix = collapsed == "~" || collapsed.hasPrefix("~/")
+        var segments: [String] = []
+        for rawPart in collapsed.split(separator: "/", omittingEmptySubsequences: true) {
+            let part = String(rawPart)
+            if part == "." {
+                continue
+            }
+            if part == ".." {
+                if let last = segments.last, last != ".." && !(hasTildePrefix && segments.count == 1 && last == "~") {
+                    segments.removeLast()
+                } else if !hasLeadingSlash && !hasTildePrefix {
+                    segments.append(part)
+                }
+                continue
+            }
+            segments.append(part)
+        }
+
+        if hasLeadingSlash {
+            return segments.isEmpty ? "/" : "/" + segments.joined(separator: "/")
+        }
+        if hasTildePrefix {
+            if segments.isEmpty || segments[0] != "~" {
+                return segments.isEmpty ? "~" : "~/" + segments.joined(separator: "/")
+            }
+            return segments.count == 1 ? "~" : segments.joined(separator: "/")
+        }
+        return segments.isEmpty ? "." : segments.joined(separator: "/")
+    }
+
     public static func repoHash(for repoPath: String) -> String {
-        let normalized = normalize(repoPath)
-        let digest = SHA256.hash(data: Data(normalized.utf8))
+        let key = repoPath.contains("://") ? repoPath : normalize(repoPath)
+        let digest = SHA256.hash(data: Data(key.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 

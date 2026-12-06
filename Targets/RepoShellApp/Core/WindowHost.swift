@@ -133,6 +133,7 @@ struct RefSelectionPicker: View {
     let repoPath: String
     @Binding var selectedRef: String
     var allowHEAD: Bool = true
+    var remoteSession: RemoteSession? = nil
 
     @State private var kind: RefSelectionKind = .branch
     @State private var references: [GitReference] = []
@@ -185,7 +186,8 @@ struct RefSelectionPicker: View {
             }
         }
         .task {
-            if let refs = try? await AppContainer.shared.gitProvider.listReferences(repoPath: repoPath) {
+            let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+            if let refs = try? await ctx.gitProvider.listReferences(repoPath: repoPath) {
                 self.references = refs
                 if selectedRef.isEmpty {
                     if let cur = refs.first(where: { $0.isCurrent }) {

@@ -6,11 +6,20 @@ import RepoShellVcs
 
 struct ResolveWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
+
     @State private var conflicted: [VcsStatusItem] = []
     @State private var selected: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             HStack {
                 Text(L("Conflicted Files", "冲突文件"))
                     .font(.headline)
@@ -50,11 +59,13 @@ struct ResolveWindowView: View {
                         Button(L("Mark as Resolved", "标记为已解决")) {
                             resolve([item], strategy: .markResolved)
                         }
-                        Button(L("Open Merge Tool", "使用合并工具打开")) {
-                            launchExternalMerge(for: item)
-                        }
-                        Button(L("Reveal in Finder", "在访达中显示")) {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.absolutePath)])
+                        if !context.isRemote {
+                            Button(L("Open Merge Tool", "使用合并工具打开")) {
+                                launchExternalMerge(for: item)
+                            }
+                            Button(L("Reveal in Finder", "在访达中显示")) {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.absolutePath)])
+                            }
                         }
                     }
                 }
@@ -74,7 +85,7 @@ struct ResolveWindowView: View {
                 }.disabled(selected.isEmpty)
                 Spacer()
                 Button(L("Close", "关闭")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "resolve-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "resolve-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
             }
@@ -88,7 +99,7 @@ struct ResolveWindowView: View {
     }
 
     private func reload() async {
-        if let res = try? await AppContainer.shared.gitProvider.status(repoPath: repoPath) {
+        if let res = try? await context.gitProvider.status(repoPath: repoPath) {
             conflicted = res.items.filter { $0.status == .unmerged }
             selected = Set(conflicted.map { $0.relativePath })
         }
@@ -97,23 +108,30 @@ struct ResolveWindowView: View {
     private func resolve(_ targets: [VcsStatusItem], strategy: ConflictResolutionStrategy) {
         Task {
             for item in targets {
-                _ = try? await AppContainer.shared.gitProvider.resolveConflict(repoPath: repoPath, path: item.absolutePath, strategy: strategy)
+                _ = try? await context.gitProvider.resolveConflict(repoPath: repoPath, path: item.absolutePath, strategy: strategy)
             }
-            AppContainer.shared.triggerRefresh(repoPath: repoPath)
+            context.triggerLocalRefreshIfNeeded()
             await reload()
         }
     }
 
     private func launchExternalMerge(for item: VcsStatusItem) {
+        if context.isRemote {
+            AlertHelper.showInfo(
+                L("External Merge Tool Unavailable", "远端仓库暂不支持外部合并工具"),
+                message: L("Please resolve conflicts using Use Ours, Use Theirs, or Mark as Resolved.", "请使用“使用 Ours”、“使用 Theirs”或“标记为已解决”完成冲突处理。")
+            )
+            return
+        }
         Task {
             let tmpDir = FileManager.default.temporaryDirectory
             let baseTmp = tmpDir.appendingPathComponent("base_\(UUID().uuidString.prefix(6))_\(URL(fileURLWithPath: item.relativePath).lastPathComponent)")
             let oursTmp = tmpDir.appendingPathComponent("ours_\(UUID().uuidString.prefix(6))_\(URL(fileURLWithPath: item.relativePath).lastPathComponent)")
             let theirsTmp = tmpDir.appendingPathComponent("theirs_\(UUID().uuidString.prefix(6))_\(URL(fileURLWithPath: item.relativePath).lastPathComponent)")
 
-            _ = try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: item.relativePath, revision: ":1", to: baseTmp.path)
-            _ = try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: item.relativePath, revision: ":2", to: oursTmp.path)
-            _ = try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: item.relativePath, revision: ":3", to: theirsTmp.path)
+            _ = try? await context.gitProvider.extractFile(repoPath: repoPath, path: item.relativePath, revision: ":1", to: baseTmp.path)
+            _ = try? await context.gitProvider.extractFile(repoPath: repoPath, path: item.relativePath, revision: ":2", to: oursTmp.path)
+            _ = try? await context.gitProvider.extractFile(repoPath: repoPath, path: item.relativePath, revision: ":3", to: theirsTmp.path)
 
             let prefs = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences
             let launched = (try? AppContainer.shared.diffToolManager.launchMerge(
@@ -136,12 +154,20 @@ struct ResolveWindowView: View {
 struct RevertWindowView: View {
     let repoPath: String
     let preselectedPaths: [String]
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var items: [VcsStatusItem] = []
     @State private var selected: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             HStack {
                 Toggle(L("Select / Deselect All", "全选 / 全不选"), isOn: Binding(
                     get: { !items.isEmpty && selected.count == items.count },
@@ -175,7 +201,8 @@ struct RevertWindowView: View {
                             repoPath: repoPath,
                             filePath: item.absolutePath,
                             revision: "HEAD",
-                            rightTitle: L("Working Tree", "工作区")
+                            rightTitle: L("Working Tree", "工作区"),
+                            remoteSession: remoteSession
                         )
                     }
                 }
@@ -189,16 +216,16 @@ struct RevertWindowView: View {
                     .foregroundColor(.secondary)
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "revert-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "revert-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Revert", "复原")) {
                     let absPaths = items.filter { selected.contains($0.relativePath) }.map { $0.absolutePath }
                     Task {
                         do {
-                            _ = try await AppContainer.shared.gitProvider.revert(repoPath: repoPath, paths: absPaths)
-                            AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                            AppContainer.shared.windowCoordinator.closeWindow(key: "revert-\(repoPath)")
+                            _ = try await context.gitProvider.revert(repoPath: repoPath, paths: absPaths)
+                            context.triggerLocalRefreshIfNeeded()
+                            AppContainer.shared.windowCoordinator.closeWindow(key: "revert-\(context.windowKeyScope)")
                         } catch {
                             AlertHelper.showError(error)
                         }
@@ -214,7 +241,7 @@ struct RevertWindowView: View {
     }
 
     private func reload() async {
-        if let res = try? await AppContainer.shared.gitProvider.status(repoPath: repoPath, options: VcsStatusOptions(includeIgnored: false, includeUntracked: true)) {
+        if let res = try? await context.gitProvider.status(repoPath: repoPath, options: VcsStatusOptions(includeIgnored: false, includeUntracked: true)) {
             items = res.items.filter { $0.status != .normal && $0.status != .ignored }
             let preRels = preselectedPaths.compactMap { PathUtils.relativePath(of: $0, inside: repoPath) }
             if !preRels.isEmpty && !preRels.contains("") {
@@ -233,6 +260,11 @@ struct RevertWindowView: View {
 struct StashSaveWindowView: View {
     let repoPath: String
     let preselectedPaths: [String]
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var message: String = ""
     @State private var includeUntracked = false
@@ -242,6 +274,9 @@ struct StashSaveWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             VStack(alignment: .leading, spacing: 8) {
                 Text(L("Stash Message:", "储藏信息：")).font(.subheadline.weight(.medium))
                 TextField(L("Optional description…", "可选描述…"), text: $message)
@@ -271,22 +306,22 @@ struct StashSaveWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "stash-save-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "stash-save-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Stash Push", "储藏推入")) {
                     let paths = selected.count == items.count ? [] : items.filter { selected.contains($0.relativePath) }.map { $0.absolutePath }
                     Task {
                         do {
-                            _ = try await AppContainer.shared.gitProvider.stashSave(
+                            _ = try await context.gitProvider.stashSave(
                                 repoPath: repoPath,
                                 message: message,
                                 includeUntracked: includeUntracked,
                                 includeAll: includeAll,
                                 paths: paths
                             )
-                            AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                            AppContainer.shared.windowCoordinator.closeWindow(key: "stash-save-\(repoPath)")
+                            context.triggerLocalRefreshIfNeeded()
+                            AppContainer.shared.windowCoordinator.closeWindow(key: "stash-save-\(context.windowKeyScope)")
                         } catch {
                             AlertHelper.showError(error)
                         }
@@ -298,7 +333,7 @@ struct StashSaveWindowView: View {
             .padding()
         }
         .task {
-            if let res = try? await AppContainer.shared.gitProvider.status(repoPath: repoPath, options: VcsStatusOptions(includeIgnored: false, includeUntracked: true)) {
+            if let res = try? await context.gitProvider.status(repoPath: repoPath, options: VcsStatusOptions(includeIgnored: false, includeUntracked: true)) {
                 items = res.items
                 selected = Set(items.map { $0.relativePath })
             }
@@ -308,21 +343,36 @@ struct StashSaveWindowView: View {
 
 struct StashListWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
+
     @State private var stashes: [GitStashEntry] = []
     @State private var selectedRef: String?
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             HStack {
                 Text(L("Stash List", "储藏列表")).font(.headline)
                 Spacer()
                 Button(L("New Stash…", "新建储藏…")) {
-                    AppContainer.shared.windowCoordinator.dispatch(action: .stashPush, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                    AppContainer.shared.windowCoordinator.dispatch(
+                        action: .stashPush,
+                        repoPath: repoPath,
+                        targetDir: repoPath,
+                        selectedPaths: [],
+                        remoteSession: remoteSession
+                    )
                 }
                 Button(L("Clear All", "删除全部")) {
                     if AlertHelper.confirm(title: L("Clear All Stashes", "删除全部储藏"), message: L("Remove all stash entries permanently?", "确定清空所有储藏吗？")) {
                         Task {
-                            _ = try? await AppContainer.shared.gitProvider.stashClear(repoPath: repoPath)
+                            _ = try? await context.gitProvider.stashClear(repoPath: repoPath)
                             await reload()
                         }
                     }
@@ -359,8 +409,8 @@ struct StashListWindowView: View {
                         Button(L("Pop Stash", "应用并删除 (Pop)")) { apply(s.refName, pop: true) }
                         Button(L("Branch from Stash…", "从储藏创建分支…")) {
                             Task {
-                                _ = try? await AppContainer.shared.gitProvider.stashBranch(repoPath: repoPath, branchName: "stash-branch-\(s.shortHash)", stashRef: s.refName)
-                                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                                _ = try? await context.gitProvider.stashBranch(repoPath: repoPath, branchName: "stash-branch-\(s.shortHash)", stashRef: s.refName)
+                                context.triggerLocalRefreshIfNeeded()
                                 await reload()
                             }
                         }
@@ -380,7 +430,7 @@ struct StashListWindowView: View {
                 }
                 Spacer()
                 Button(L("Close", "关闭")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "stash-list-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "stash-list-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
             }
@@ -390,14 +440,14 @@ struct StashListWindowView: View {
     }
 
     private func reload() async {
-        stashes = (try? await AppContainer.shared.gitProvider.listStashes(repoPath: repoPath)) ?? []
+        stashes = (try? await context.gitProvider.listStashes(repoPath: repoPath)) ?? []
     }
 
     private func apply(_ ref: String, pop: Bool) {
         Task {
             do {
-                _ = try await AppContainer.shared.gitProvider.stashApply(repoPath: repoPath, stashRef: ref, pop: pop)
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                _ = try await context.gitProvider.stashApply(repoPath: repoPath, stashRef: ref, pop: pop)
+                context.triggerLocalRefreshIfNeeded()
                 await reload()
             } catch {
                 AlertHelper.showError(error)
@@ -407,7 +457,7 @@ struct StashListWindowView: View {
 
     private func drop(_ ref: String) {
         Task {
-            _ = try? await AppContainer.shared.gitProvider.stashDrop(repoPath: repoPath, stashRef: ref)
+            _ = try? await context.gitProvider.stashDrop(repoPath: repoPath, stashRef: ref)
             await reload()
         }
     }
@@ -511,55 +561,65 @@ struct RepoInfoWindowView: View {
 
 struct RemotesWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var remotes: [GitRemote] = []
     @State private var newName: String = ""
     @State private var newURL: String = ""
 
     var body: some View {
-        VStack(spacing: 10) {
-            List(remotes) { r in
+        VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
+            VStack(spacing: 10) {
+                List(remotes) { r in
+                    HStack {
+                        Text(r.name).fontWeight(.semibold).frame(width: 100, alignment: .leading)
+                        Text(r.fetchURL).font(.caption).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button(L("Remove", "移除")) {
+                            Task {
+                                _ = try? await context.gitProvider.removeRemote(repoPath: repoPath, name: r.name)
+                                await reload()
+                            }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+
                 HStack {
-                    Text(r.name).fontWeight(.semibold).frame(width: 100, alignment: .leading)
-                    Text(r.fetchURL).font(.caption).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button(L("Remove", "移除")) {
+                    TextField(L("Name (e.g. origin)", "名称"), text: $newName)
+                        .frame(width: 130)
+                    TextField(L("Remote URL", "远程 URL"), text: $newURL)
+                    Button(L("Add / Update", "添加 / 更新")) {
+                        let n = newName.trimmingCharacters(in: .whitespaces)
+                        let u = newURL.trimmingCharacters(in: .whitespaces)
+                        guard !n.isEmpty, !u.isEmpty else { return }
                         Task {
-                            _ = try? await AppContainer.shared.gitProvider.removeRemote(repoPath: repoPath, name: r.name)
+                            if remotes.contains(where: { $0.name == n }) {
+                                _ = try? await context.gitProvider.setRemoteURL(repoPath: repoPath, name: n, url: u)
+                            } else {
+                                _ = try? await context.gitProvider.addRemote(repoPath: repoPath, name: n, url: u)
+                            }
+                            newName = ""
+                            newURL = ""
                             await reload()
                         }
                     }
                 }
+                .padding([.horizontal, .bottom])
             }
-            .listStyle(.inset)
-
-            HStack {
-                TextField(L("Name (e.g. origin)", "名称"), text: $newName)
-                    .frame(width: 130)
-                TextField(L("Remote URL", "远程 URL"), text: $newURL)
-                Button(L("Add / Update", "添加 / 更新")) {
-                    let n = newName.trimmingCharacters(in: .whitespaces)
-                    let u = newURL.trimmingCharacters(in: .whitespaces)
-                    guard !n.isEmpty, !u.isEmpty else { return }
-                    Task {
-                        if remotes.contains(where: { $0.name == n }) {
-                            _ = try? await AppContainer.shared.gitProvider.setRemoteURL(repoPath: repoPath, name: n, url: u)
-                        } else {
-                            _ = try? await AppContainer.shared.gitProvider.addRemote(repoPath: repoPath, name: n, url: u)
-                        }
-                        newName = ""
-                        newURL = ""
-                        await reload()
-                    }
-                }
-            }
-            .padding([.horizontal, .bottom])
         }
         .task { await reload() }
     }
 
     private func reload() async {
-        remotes = (try? await AppContainer.shared.gitProvider.listRemotes(repoPath: repoPath)) ?? []
+        remotes = (try? await context.gitProvider.listRemotes(repoPath: repoPath)) ?? []
     }
 }
 
@@ -567,6 +627,11 @@ struct RemotesWindowView: View {
 
 struct ExportWindowView: View {
     let repoPath: String
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var revision: String = "HEAD"
     @State private var asZip: Bool = true
@@ -574,9 +639,12 @@ struct ExportWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
             Form {
                 Section(header: Text(L("Revision:", "版本："))) {
-                    RefSelectionPicker(repoPath: repoPath, selectedRef: $revision, allowHEAD: true)
+                    RefSelectionPicker(repoPath: repoPath, selectedRef: $revision, allowHEAD: true, remoteSession: remoteSession)
                 }
                 Toggle(L("Export as Zip archive", "导出为 Zip 文件"), isOn: $asZip)
                 HStack {
@@ -600,17 +668,24 @@ struct ExportWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "export-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "export-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Export", "导出")) {
                     let rev = revision.isEmpty ? "HEAD" : revision
                     let dest = destPath
                     let zip = asZip
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "export-\(repoPath)")
-                    AppContainer.shared.windowCoordinator.runTaskWithProgress(title: L("Export", "导出"), repoPath: repoPath) { _ in
-                        try await AppContainer.shared.gitProvider.export(repoPath: repoPath, revision: rev, destinationPath: dest, asZip: zip)
+                    let provider = context.gitProvider
+                    remoteSession?.beginOperation()
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "export-\(context.windowKeyScope)")
+                    AppContainer.shared.windowCoordinator.runTaskWithProgress(
+                        title: L("Export", "导出"),
+                        repoPath: repoPath,
+                        remoteSession: remoteSession
+                    ) { _ in
+                        try await provider.export(repoPath: repoPath, revision: rev, destinationPath: dest, asZip: zip)
                     }
+                    remoteSession?.endOperation()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(destPath.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -624,6 +699,11 @@ struct ExportWindowView: View {
 struct IgnoreWindowView: View {
     let repoPath: String
     let targetPaths: [String]
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     enum IgnorePatternMode: Int {
         case byName
@@ -648,38 +728,50 @@ struct IgnoreWindowView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Picker(L("Ignore By:", "忽略方式："), selection: $mode) {
-                Text(L("By File Name / Path", "通过文件名 / 路径")).tag(IgnorePatternMode.byName)
-                Text(L("By Extension (*.ext)", "通过后缀名 (*.ext)")).tag(IgnorePatternMode.byExtension)
+        VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
             }
-            .pickerStyle(.radioGroup)
+            VStack(alignment: .leading, spacing: 12) {
+                Picker(L("Ignore By:", "忽略方式："), selection: $mode) {
+                    Text(L("By File Name / Path", "通过文件名 / 路径")).tag(IgnorePatternMode.byName)
+                    Text(L("By Extension (*.ext)", "通过后缀名 (*.ext)")).tag(IgnorePatternMode.byExtension)
+                }
+                .pickerStyle(.radioGroup)
 
-            Text(L("Patterns to append to .gitignore:", "将添加到 .gitignore 的规则："))
-                .font(.caption)
-                .foregroundColor(.secondary)
-            Text(patterns.joined(separator: "\n"))
-                .font(.system(.caption, design: .monospaced))
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.08))
-                .cornerRadius(6)
+                Text(L("Patterns to append to .gitignore:", "将添加到 .gitignore 的规则："))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(patterns.joined(separator: "\n"))
+                    .font(.system(.caption, design: .monospaced))
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.08))
+                    .cornerRadius(6)
 
-            Spacer()
-            HStack {
                 Spacer()
-                Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "ignore-\(repoPath)")
+                HStack {
+                    Spacer()
+                    Button(L("Cancel", "取消")) {
+                        AppContainer.shared.windowCoordinator.closeWindow(key: "ignore-\(context.windowKeyScope)")
+                    }
+                    Button(L("OK", "确定")) {
+                        let pats = patterns
+                        Task {
+                            do {
+                                try await context.gitProvider.appendToGitIgnoreAsync(repoPath: repoPath, patterns: pats)
+                                context.triggerLocalRefreshIfNeeded()
+                                AppContainer.shared.windowCoordinator.closeWindow(key: "ignore-\(context.windowKeyScope)")
+                            } catch {
+                                AlertHelper.showError(error)
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                Button(L("OK", "确定")) {
-                    try? AppContainer.shared.gitProvider.appendToGitIgnore(repoPath: repoPath, patterns: patterns)
-                    AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "ignore-\(repoPath)")
-                }
-                .buttonStyle(.borderedProminent)
             }
+            .padding()
         }
-        .padding()
     }
 }
 
@@ -733,6 +825,8 @@ final class TaskProgressModel: ObservableObject {
 
     let title: String
     let repoPath: String?
+    let isRemote: Bool
+    let remoteSession: RemoteSession?
     let operation: @Sendable (@escaping @Sendable (String) -> Void) async throws -> VcsCommandResult
 
     @Published var isRunning = false
@@ -748,10 +842,14 @@ final class TaskProgressModel: ObservableObject {
     init(
         title: String,
         repoPath: String?,
+        isRemote: Bool = false,
+        remoteSession: RemoteSession? = nil,
         operation: @escaping @Sendable (@escaping @Sendable (String) -> Void) async throws -> VcsCommandResult
     ) {
         self.title = title
         self.repoPath = repoPath
+        self.isRemote = isRemote || remoteSession != nil
+        self.remoteSession = remoteSession
         self.operation = operation
         self.autoClose = UserDefaults.standard.bool(forKey: Self.autoCloseDefaultsKey)
     }
@@ -776,7 +874,9 @@ final class TaskProgressModel: ObservableObject {
                 outputLines.append(L("Completed successfully.", "操作已完成。"))
                 succeeded = true
                 isRunning = false
-                if let repo = repoPath {
+                if let remoteSession {
+                    AppContainer.shared.refreshRemoteRepositoryStatus(for: remoteSession)
+                } else if !isRemote, let repo = repoPath {
                     AppContainer.shared.triggerRefresh(repoPath: repo)
                 }
             } catch let err as VcsError {

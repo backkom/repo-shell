@@ -5,6 +5,11 @@ import RepoShellVcs
 struct LogWindowView: View {
     let repoPath: String
     let initialPathFilter: String?
+    let remoteSession: RemoteSession?
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var commits: [VcsCommit] = []
     @State private var commitIndexByID: [String: VcsCommit] = [:]
@@ -23,9 +28,10 @@ struct LogWindowView: View {
     @State private var limit: Int = 200
     @State private var isLoading: Bool = false
 
-    init(repoPath: String, initialPathFilter: String? = nil) {
+    init(repoPath: String, initialPathFilter: String? = nil, remoteSession: RemoteSession? = nil) {
         self.repoPath = repoPath
         self.initialPathFilter = initialPathFilter
+        self.remoteSession = remoteSession
         let rel = initialPathFilter.flatMap { PathUtils.relativePath(of: $0, inside: repoPath) } ?? ""
         _pathFilter = State(initialValue: rel)
     }
@@ -58,6 +64,10 @@ struct LogWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
+
             // Filter Toolbar
             HStack(spacing: 8) {
                 Picker(L("Scope:", "范围："), selection: $selectedRevisionScope) {
@@ -161,6 +171,7 @@ struct LogWindowView: View {
                 if let commit = activeCommit {
                     LogCommitDetailSection(
                         repoPath: repoPath,
+                        remoteSession: remoteSession,
                         commit: commit,
                         headCommitHash: commits.first?.hash,
                         onReload: {
@@ -201,7 +212,7 @@ struct LogWindowView: View {
                     Task { await reload() }
                 }
                 Button(L("Close", "关闭")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "log-\(repoPath)-\(initialPathFilter ?? "")")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "log-\(context.windowKeyScope)-\(initialPathFilter ?? "")")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
             }
@@ -210,7 +221,7 @@ struct LogWindowView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .task {
-            if let refs = try? await AppContainer.shared.gitProvider.listReferences(repoPath: repoPath) {
+            if let refs = try? await context.gitProvider.listReferences(repoPath: repoPath) {
                 references = refs
             }
             await reload()
@@ -239,7 +250,8 @@ struct LogWindowView: View {
                 AppContainer.shared.windowCoordinator.openCompareRevisions(
                     repoPath: repoPath,
                     rev1: selectedCommits[1].hash,
-                    rev2: selectedCommits[0].hash
+                    rev2: selectedCommits[0].hash,
+                    remoteSession: remoteSession
                 )
             })
             menu.addItem(.separator())
@@ -247,70 +259,94 @@ struct LogWindowView: View {
 
         if let parent = commit.parents.first {
             menu.addItem(ClosureMenuItem(title: L("Compare with Previous Version", "与前一版本进行对比")) {
-                AppContainer.shared.windowCoordinator.openCompareRevisions(repoPath: repoPath, rev1: parent, rev2: commit.hash)
+                AppContainer.shared.windowCoordinator.openCompareRevisions(
+                    repoPath: repoPath,
+                    rev1: parent,
+                    rev2: commit.hash,
+                    remoteSession: remoteSession
+                )
             })
         }
         menu.addItem(ClosureMenuItem(title: L("Compare with Working Tree", "与工作目录进行对比")) {
-            AppContainer.shared.windowCoordinator.openCompareRevisions(repoPath: repoPath, rev1: commit.hash, rev2: "HEAD")
+            AppContainer.shared.windowCoordinator.openCompareRevisions(
+                repoPath: repoPath,
+                rev1: commit.hash,
+                rev2: "HEAD",
+                remoteSession: remoteSession
+            )
         })
         menu.addItem(ClosureMenuItem(title: L("Browse Repository at This Commit", "浏览此提交版本库")) {
-            AppContainer.shared.windowCoordinator.openRepoBrowser(repoPath: repoPath, revision: commit.hash)
+            AppContainer.shared.windowCoordinator.openRepoBrowser(
+                repoPath: repoPath,
+                revision: commit.hash,
+                remoteSession: remoteSession
+            )
         })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: L("Checkout This Commit…", "切换到/签出此提交…")) {
             Task {
-                _ = try? await AppContainer.shared.gitProvider.checkout(repoPath: repoPath, target: commit.hash)
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                _ = try? await context.gitProvider.checkout(repoPath: repoPath, target: commit.hash)
+                context.triggerLocalRefreshIfNeeded()
             }
         })
         menu.addItem(ClosureMenuItem(title: L("Create Branch Here…", "在此创建分支…")) {
+            let key = "create-branch-\(context.windowKeyScope)-\(commit.shortHash)"
             AppContainer.shared.windowCoordinator.presentWindow(
-                key: "create-branch-\(repoPath)-\(commit.shortHash)",
+                key: key,
                 title: L("Create Branch", "创建分支"),
                 size: NSSize(width: 480, height: 310),
-                view: CreateBranchWindowView(repoPath: repoPath, initialStartPoint: commit.hash)
+                remoteSession: remoteSession,
+                view: CreateBranchWindowView(repoPath: repoPath, initialStartPoint: commit.hash, windowKey: key, remoteSession: remoteSession)
             )
         })
         menu.addItem(ClosureMenuItem(title: L("Create Tag Here…", "在此创建标签…")) {
+            let key = "create-tag-\(context.windowKeyScope)-\(commit.shortHash)"
             AppContainer.shared.windowCoordinator.presentWindow(
-                key: "create-tag-\(repoPath)-\(commit.shortHash)",
+                key: key,
                 title: L("Create Tag", "创建标签"),
                 size: NSSize(width: 480, height: 330),
-                view: CreateTagWindowView(repoPath: repoPath, initialTarget: commit.hash)
+                remoteSession: remoteSession,
+                view: CreateTagWindowView(repoPath: repoPath, initialTarget: commit.hash, windowKey: key, remoteSession: remoteSession)
             )
         })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: L("Cherry-Pick Selected Commits…", "摘取所选提交…")) {
             let list = selectedCommits.isEmpty ? [commit] : selectedCommits.reversed()
-            AppContainer.shared.windowCoordinator.openCherryPickWithCommits(repoPath: repoPath, commits: Array(list))
+            AppContainer.shared.windowCoordinator.openCherryPickWithCommits(
+                repoPath: repoPath,
+                commits: Array(list),
+                remoteSession: remoteSession
+            )
         })
         menu.addItem(ClosureMenuItem(title: L("Merge into Current Branch…", "合并到当前分支…")) {
             Task {
-                _ = try? await AppContainer.shared.gitProvider.merge(repoPath: repoPath, options: GitMergeOptions(sourceRef: commit.hash))
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                _ = try? await context.gitProvider.merge(repoPath: repoPath, options: GitMergeOptions(sourceRef: commit.hash))
+                context.triggerLocalRefreshIfNeeded()
                 await reload()
             }
         })
         menu.addItem(ClosureMenuItem(title: L("Rebase Current Branch onto This", "将当前分支变基到该版本")) {
             Task {
-                _ = try? await AppContainer.shared.gitProvider.runGit(repoPath: repoPath, arguments: ["rebase", commit.hash])
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                _ = try? await context.gitProvider.runGit(repoPath: repoPath, arguments: ["rebase", commit.hash])
+                context.triggerLocalRefreshIfNeeded()
                 await reload()
             }
         })
         menu.addItem(ClosureMenuItem(title: L("Reset Current Branch to This…", "将当前分支重置到该版本…")) {
+            let key = "reset-\(context.windowKeyScope)-\(commit.shortHash)"
             AppContainer.shared.windowCoordinator.presentWindow(
-                key: "reset-\(repoPath)-\(commit.shortHash)",
+                key: key,
                 title: L("Reset", "重置"),
                 size: NSSize(width: 520, height: 360),
-                view: ResetWindowView(repoPath: repoPath, initialTarget: commit.hash)
+                remoteSession: remoteSession,
+                view: ResetWindowView(repoPath: repoPath, initialTarget: commit.hash, windowKey: key, remoteSession: remoteSession)
             )
         })
         menu.addItem(ClosureMenuItem(title: L("Revert Changes by This Commit", "撤销此提交所做的修改")) {
             Task {
                 do {
-                    _ = try await AppContainer.shared.gitProvider.revertCommit(repoPath: repoPath, commitHash: commit.hash)
-                    AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                    _ = try await context.gitProvider.revertCommit(repoPath: repoPath, commitHash: commit.hash)
+                    context.triggerLocalRefreshIfNeeded()
                     await reload()
                 } catch {
                     AlertHelper.showError(error)
@@ -322,8 +358,8 @@ struct LogWindowView: View {
                 let combined = selectedCommits.reversed().map { $0.subject }.joined(separator: "\n\n")
                 Task {
                     do {
-                        _ = try await AppContainer.shared.gitProvider.squashCommits(repoPath: repoPath, baseParentHash: oldestParent, message: combined)
-                        AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                        _ = try await context.gitProvider.squashCommits(repoPath: repoPath, baseParentHash: oldestParent, message: combined)
+                        context.triggerLocalRefreshIfNeeded()
                         await reload()
                     } catch {
                         AlertHelper.showError(error)
@@ -337,7 +373,7 @@ struct LogWindowView: View {
             panel.nameFieldStringValue = "\(URL(fileURLWithPath: repoPath).lastPathComponent)-\(commit.shortHash).zip"
             if panel.runModal() == .OK, let dest = panel.url {
                 Task {
-                    _ = try? await AppContainer.shared.gitProvider.export(repoPath: repoPath, revision: commit.hash, destinationPath: dest.path, asZip: true)
+                    _ = try? await context.gitProvider.export(repoPath: repoPath, revision: commit.hash, destinationPath: dest.path, asZip: true)
                 }
             }
         })
@@ -354,9 +390,21 @@ struct LogWindowView: View {
     private func diffChangedPath(_ changed: VcsChangedPath, commit: VcsCommit) {
         let abs = PathUtils.normalize("\(repoPath)/\(changed.path)")
         if let parent = commit.parents.first {
-            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(repoPath: repoPath, filePath: abs, leftRev: parent, rightRev: commit.hash)
+            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(
+                repoPath: repoPath,
+                filePath: abs,
+                leftRev: parent,
+                rightRev: commit.hash,
+                remoteSession: remoteSession
+            )
         } else {
-            AppContainer.shared.windowCoordinator.openDiffWithRevision(repoPath: repoPath, filePath: abs, revision: commit.hash, rightTitle: commit.shortHash)
+            AppContainer.shared.windowCoordinator.openDiffWithRevision(
+                repoPath: repoPath,
+                filePath: abs,
+                revision: commit.hash,
+                rightTitle: commit.shortHash,
+                remoteSession: remoteSession
+            )
         }
     }
 
@@ -365,7 +413,7 @@ struct LogWindowView: View {
         panel.nameFieldStringValue = URL(fileURLWithPath: path).lastPathComponent
         if panel.runModal() == .OK, let url = panel.url {
             Task {
-                try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: path, revision: commitHash, to: url.path)
+                try? await context.gitProvider.extractFile(repoPath: repoPath, path: path, revision: commitHash, to: url.path)
             }
         }
     }
@@ -398,7 +446,7 @@ struct LogWindowView: View {
             skip: 0
         )
         do {
-            let loaded = try await AppContainer.shared.gitProvider.log(repoPath: repoPath, query: query)
+            let loaded = try await context.gitProvider.log(repoPath: repoPath, query: query)
             let layouts = CommitGraphLayoutEngine.computeLayouts(for: loaded)
             let index = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             detailUpdateTask?.cancel()
@@ -419,6 +467,7 @@ struct LogWindowView: View {
 
 private struct LogCommitDetailSection: View, Equatable {
     let repoPath: String
+    let remoteSession: RemoteSession?
     let commit: VcsCommit
     let headCommitHash: String?
     let onReload: () -> Void
@@ -429,6 +478,7 @@ private struct LogCommitDetailSection: View, Equatable {
 
     static func == (lhs: LogCommitDetailSection, rhs: LogCommitDetailSection) -> Bool {
         lhs.repoPath == rhs.repoPath
+            && lhs.remoteSession?.id == rhs.remoteSession?.id
             && lhs.commit == rhs.commit
             && lhs.headCommitHash == rhs.headCommitHash
     }
@@ -482,7 +532,8 @@ private struct LogCommitDetailSection: View, Equatable {
                         AppContainer.shared.windowCoordinator.openEditNotes(
                             repoPath: repoPath,
                             commitHash: commit.hash,
-                            currentNote: commit.note ?? ""
+                            currentNote: commit.note ?? "",
+                            remoteSession: remoteSession
                         )
                     }
                     .controlSize(.small)
@@ -492,7 +543,8 @@ private struct LogCommitDetailSection: View, Equatable {
                             let fullMsg = commit.body.isEmpty ? commit.subject : "\(commit.subject)\n\n\(commit.body)"
                             AppContainer.shared.windowCoordinator.openEditCommitMessage(
                                 repoPath: repoPath,
-                                initialMessage: fullMsg
+                                initialMessage: fullMsg,
+                                remoteSession: remoteSession
                             ) {
                                 onReload()
                             }
@@ -594,12 +646,19 @@ private struct LogCommitDetailSection: View, Equatable {
                                     repoPath: repoPath,
                                     filePath: abs,
                                     revision: commit.hash,
-                                    rightTitle: L("Working Tree", "工作区")
+                                    rightTitle: L("Working Tree", "工作区"),
+                                    remoteSession: remoteSession
                                 )
                             }
                             Button(L("Show Log for This File", "显示此文件日志")) {
                                 let abs = PathUtils.normalize("\(repoPath)/\(changed.path)")
-                                AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [abs])
+                                AppContainer.shared.windowCoordinator.dispatch(
+                                    action: .showLog,
+                                    repoPath: repoPath,
+                                    targetDir: repoPath,
+                                    selectedPaths: [abs],
+                                    remoteSession: remoteSession
+                                )
                             }
                             Button(L("Blame…", "追溯…")) {
                                 let abs = PathUtils.normalize("\(repoPath)/\(changed.path)")
@@ -608,7 +667,8 @@ private struct LogCommitDetailSection: View, Equatable {
                                     filePath: abs,
                                     revision: commit.hash,
                                     ignoreWhitespace: false,
-                                    hideAuthorAndDate: false
+                                    hideAuthorAndDate: false,
+                                    remoteSession: remoteSession
                                 )
                             }
                             Divider()
@@ -616,10 +676,18 @@ private struct LogCommitDetailSection: View, Equatable {
                                 onSaveFileAtCommit(changed.path)
                             }
                             Button(L("Revert to This Version", "复原至此版本")) {
-                                let abs = PathUtils.normalize("\(repoPath)/\(changed.path)")
+                                let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
                                 Task {
-                                    try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: changed.path, revision: commit.hash, to: abs)
-                                    AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                                    do {
+                                        try await ctx.gitProvider.restoreFileFromRevision(
+                                            repoPath: repoPath,
+                                            path: changed.path,
+                                            revision: commit.hash
+                                        )
+                                        ctx.triggerLocalRefreshIfNeeded()
+                                    } catch {
+                                        AlertHelper.showError(error)
+                                    }
                                 }
                             }
                             Button(L("Copy Path", "拷贝路径")) {

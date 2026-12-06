@@ -110,8 +110,23 @@ final class WindowCoordinator {
         }
     }
 
-    func dispatch(action: MenuAction, repoPath: String?, targetDir: String, selectedPaths: [String]) {
+    func dispatch(
+        action: MenuAction,
+        repoPath: String?,
+        targetDir: String,
+        selectedPaths: [String],
+        remoteSession: RemoteSession? = nil
+    ) {
         let container = AppContainer.shared
+        let resolveTargetRepo: () -> String? = {
+            if let remoteSession {
+                return repoPath ?? remoteSession.repoPath
+            }
+            return self.resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths)
+        }
+        let resolvedVcsType: (String) -> VcsType = { repo in
+            remoteSession?.vcsType ?? self.vcsType(for: repo)
+        }
 
         switch action {
         case .showApp:
@@ -163,194 +178,230 @@ final class WindowCoordinator {
             )
 
         case .gitCommit:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
-                dispatch(action: .svnCommit, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
+                dispatch(action: .svnCommit, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths, remoteSession: remoteSession)
                 return
             }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "commit-\(repo)",
-                title: L("Git Commit", "Git 提交") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "commit-\(ctx.windowKeyScope)",
+                title: L("Git Commit", "Git 提交") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 820, height: 600),
                 autosave: "CommitWindow",
-                view: CommitWindowView(repoPath: repo, preselectedPaths: selectedPaths)
+                remoteSession: remoteSession,
+                view: CommitWindowView(repoPath: repo, preselectedPaths: selectedPaths, remoteSession: remoteSession)
             )
 
         case .gitPull:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
-                dispatch(action: .svnUpdate, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
+                dispatch(action: .svnUpdate, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths, remoteSession: remoteSession)
                 return
             }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "pull-\(repo)",
-                title: L("Git Pull", "Git 拉取") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "pull-\(ctx.windowKeyScope)",
+                title: L("Git Pull", "Git 拉取") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 520, height: 390),
-                view: PullWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: PullWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .gitFetch:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "fetch-\(repo)",
-                title: L("Git Fetch", "Git 获取") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "fetch-\(ctx.windowKeyScope)",
+                title: L("Git Fetch", "Git 获取") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 480, height: 290),
-                view: FetchWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: FetchWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .gitPush:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "push-\(repo)",
-                title: L("Git Push", "Git 推送") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "push-\(ctx.windowKeyScope)",
+                title: L("Git Push", "Git 推送") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 620, height: 480),
-                view: PushWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: PushWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .showLog:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            let filterPath = selectedPaths.count == 1 && PathUtils.normalize(selectedPaths[0]) != repo ? selectedPaths[0] : nil
-            if vcsType(for: repo) == .svn {
-                openSvnLog(repoPath: repo, target: filterPath)
+            guard let repo = resolveTargetRepo() else { return }
+            let normSelected = selectedPaths.first.map {
+                remoteSession != nil ? PathUtils.normalizeRemotePath($0) : PathUtils.normalize($0)
+            }
+            let filterPath = selectedPaths.count == 1 && normSelected != repo ? selectedPaths[0] : nil
+            if resolvedVcsType(repo) == .svn {
+                openSvnLog(repoPath: repo, target: filterPath, remoteSession: remoteSession)
             } else {
+                let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
                 presentWindow(
-                    key: "log-\(repo)-\(filterPath ?? "")",
-                    title: L("Show Log", "显示日志") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: "log-\(ctx.windowKeyScope)-\(filterPath ?? "")",
+                    title: L("Show Log", "显示日志") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 960, height: 680),
                     autosave: "LogWindow",
-                    view: LogWindowView(repoPath: repo, initialPathFilter: filterPath)
+                    remoteSession: remoteSession,
+                    view: LogWindowView(repoPath: repo, initialPathFilter: filterPath, remoteSession: remoteSession)
                 )
             }
 
         case .checkForModifications:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            if resolvedVcsType(repo) == .svn {
                 presentWindow(
-                    key: "svn-modifications-\(repo)",
-                    title: L("Check for Modifications", "检测改动") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: "svn-modifications-\(ctx.windowKeyScope)",
+                    title: L("Check for Modifications", "检测改动") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 860, height: 560),
                     autosave: "SvnModificationsWindow",
-                    view: SvnModificationsWindowView(repoPath: repo)
+                    remoteSession: remoteSession,
+                    view: SvnModificationsWindowView(repoPath: repo, remoteSession: remoteSession)
                 )
             } else {
                 presentWindow(
-                    key: "modifications-\(repo)",
-                    title: L("Check for Modifications", "检测改动") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: "modifications-\(ctx.windowKeyScope)",
+                    title: L("Check for Modifications", "检测改动") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 840, height: 560),
                     autosave: "ModificationsWindow",
-                    view: ModificationsWindowView(repoPath: repo)
+                    remoteSession: remoteSession,
+                    view: ModificationsWindowView(repoPath: repo, remoteSession: remoteSession)
                 )
             }
 
         case .browseReferences:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "refs-\(repo)",
-                title: L("Browse References", "浏览引用") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "refs-\(ctx.windowKeyScope)",
+                title: L("Browse References", "浏览引用") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 780, height: 520),
-                view: ReferencesWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: ReferencesWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .stashPush:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "stash-save-\(repo)",
-                title: L("Stash Save", "储藏") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "stash-save-\(ctx.windowKeyScope)",
+                title: L("Stash Save", "储藏") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 640, height: 470),
-                view: StashSaveWindowView(repoPath: repo, preselectedPaths: selectedPaths)
+                remoteSession: remoteSession,
+                view: StashSaveWindowView(repoPath: repo, preselectedPaths: selectedPaths, remoteSession: remoteSession)
             )
 
         case .stashList:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "stash-list-\(repo)",
-                title: L("Stash List", "储藏列表") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "stash-list-\(ctx.windowKeyScope)",
+                title: L("Stash List", "储藏列表") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 740, height: 460),
-                view: StashListWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: StashListWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .repoBrowser:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            openRepoBrowser(repoPath: repo, revision: "HEAD")
+            guard let repo = resolveTargetRepo() else { return }
+            openRepoBrowser(repoPath: repo, revision: "HEAD", remoteSession: remoteSession)
 
         case .resolveConflicts:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            if resolvedVcsType(repo) == .svn {
+                let key = "svn-resolve-\(ctx.windowKeyScope)"
                 presentWindow(
-                    key: "svn-resolve-\(repo)",
-                    title: L("Resolve Conflicts", "解决冲突") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: key,
+                    title: L("Resolve Conflicts", "解决冲突") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 680, height: 460),
-                    view: SvnResolveConflictsWindowView(repoPath: repo, preselectedPaths: selectedPaths)
+                    remoteSession: remoteSession,
+                    view: SvnResolveConflictsWindowView(repoPath: repo, preselectedPaths: selectedPaths, windowKey: key, remoteSession: remoteSession)
                 )
             } else {
                 presentWindow(
-                    key: "resolve-\(repo)",
-                    title: L("Resolve Conflicts", "解决冲突") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: "resolve-\(ctx.windowKeyScope)",
+                    title: L("Resolve Conflicts", "解决冲突") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 680, height: 460),
-                    view: ResolveWindowView(repoPath: repo)
+                    remoteSession: remoteSession,
+                    view: ResolveWindowView(repoPath: repo, remoteSession: remoteSession)
                 )
             }
 
         case .revert:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            if resolvedVcsType(repo) == .svn {
+                let key = "svn-revert-\(ctx.windowKeyScope)"
                 presentWindow(
-                    key: "svn-revert-\(repo)",
-                    title: L("SVN Revert", "SVN 复原") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: key,
+                    title: L("SVN Revert", "SVN 复原") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 660, height: 440),
-                    view: SvnRevertWindowView(repoPath: repo, preselectedPaths: selectedPaths)
+                    remoteSession: remoteSession,
+                    view: SvnRevertWindowView(repoPath: repo, preselectedPaths: selectedPaths, windowKey: key, remoteSession: remoteSession)
                 )
             } else {
                 presentWindow(
-                    key: "revert-\(repo)",
-                    title: L("Revert", "复原") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: "revert-\(ctx.windowKeyScope)",
+                    title: L("Revert", "复原") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 680, height: 460),
-                    view: RevertWindowView(repoPath: repo, preselectedPaths: selectedPaths)
+                    remoteSession: remoteSession,
+                    view: RevertWindowView(repoPath: repo, preselectedPaths: selectedPaths, remoteSession: remoteSession)
                 )
             }
 
         case .checkout:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
-                dispatch(action: .svnSwitch, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
+                dispatch(action: .svnSwitch, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths, remoteSession: remoteSession)
                 return
             }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "checkout-\(repo)",
-                title: L("Checkout / Switch", "签出 / 切换") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "checkout-\(ctx.windowKeyScope)",
+                title: L("Checkout / Switch", "签出 / 切换") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 500, height: 370),
-                view: SwitchCheckoutWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: SwitchCheckoutWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .createBranch:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
-                dispatch(action: .svnBranchTag, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
+                dispatch(action: .svnBranchTag, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths, remoteSession: remoteSession)
                 return
             }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "create-branch-\(repo)",
-                title: L("Create Branch", "创建分支") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "create-branch-\(ctx.windowKeyScope)",
+                title: L("Create Branch", "创建分支") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 480, height: 310),
-                view: CreateBranchWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: CreateBranchWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .createTag:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
-                dispatch(action: .svnBranchTag, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
+                dispatch(action: .svnBranchTag, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths, remoteSession: remoteSession)
                 return
             }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "create-tag-\(repo)",
-                title: L("Create Tag", "创建标签") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "create-tag-\(ctx.windowKeyScope)",
+                title: L("Create Tag", "创建标签") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 480, height: 330),
-                view: CreateTagWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: CreateTagWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .merge:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
                 dispatch(action: .svnMerge, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
                 return
             }
@@ -362,71 +413,99 @@ final class WindowCoordinator {
             )
 
         case .abortMerge:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             if AlertHelper.confirm(
                 title: L("Abort Merge", "放弃合并"),
                 message: L("Abort the current merge and reset working tree?", "确定要放弃当前合并并恢复工作目录吗？")
             ) {
-                runTaskWithProgress(title: L("Abort Merge", "放弃合并"), repoPath: repo) { _ in
-                    try await container.gitProvider.abortMerge(repoPath: repo)
+                runTaskWithProgress(title: L("Abort Merge", "放弃合并"), repoPath: repo, remoteSession: remoteSession) { _ in
+                    try await ctx.gitProvider.abortMerge(repoPath: repo)
                 }
             }
 
         case .reset:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "reset-\(repo)",
-                title: L("Reset", "重置") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "reset-\(ctx.windowKeyScope)",
+                title: L("Reset", "重置") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 520, height: 360),
-                view: ResetWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: ResetWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .export:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
                 let source = selectedPaths.first ?? repo
                 openSvnExport(source: source, repoPath: repo, revision: "WORKING")
             } else {
+                let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
                 presentWindow(
-                    key: "export-\(repo)",
-                    title: L("Export", "导出") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                    key: "export-\(ctx.windowKeyScope)",
+                    title: L("Export", "导出") + " — \(ctx.displayRepoTitle)",
                     size: NSSize(width: 500, height: 300),
-                    view: ExportWindowView(repoPath: repo)
+                    remoteSession: remoteSession,
+                    view: ExportWindowView(repoPath: repo, remoteSession: remoteSession)
                 )
             }
 
         case .diff:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
                 let target = selectedPaths.first ?? targetDir
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: target, isDirectory: &isDir), isDir.boolValue {
+                if let remoteSession {
                     Task {
-                        do {
-                            let diff = try await container.svnProvider.diffText(repoPath: repo, paths: selectedPaths)
-                            if diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                AlertHelper.showInfo(L("No Differences", "无差异"), message: L("No textual changes found in selected folder.", "所选目录没有文本差异。"))
-                            } else {
-                                let tmp = FileManager.default.temporaryDirectory
-                                    .appendingPathComponent("svn-diff-\(UUID().uuidString.prefix(6)).diff")
-                                try diff.write(to: tmp, atomically: true, encoding: .utf8)
-                                NSWorkspace.shared.open(tmp)
+                        let isDir = await remoteSession.svnProvider.backend.pathIsDirectory(target)
+                        if isDir {
+                            do {
+                                let diff = try await remoteSession.svnProvider.diffText(repoPath: repo, paths: selectedPaths)
+                                if diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    AlertHelper.showInfo(L("No Differences", "无差异"), message: L("No textual changes found in selected folder.", "所选目录没有文本差异。"))
+                                } else {
+                                    let tmp = FileManager.default.temporaryDirectory
+                                        .appendingPathComponent("svn-diff-\(UUID().uuidString.prefix(6)).diff")
+                                    try diff.write(to: tmp, atomically: true, encoding: .utf8)
+                                    NSWorkspace.shared.open(tmp)
+                                }
+                            } catch {
+                                AlertHelper.showError(error)
                             }
-                        } catch {
-                            AlertHelper.showError(error)
+                        } else {
+                            openDiffWithRevision(repoPath: repo, filePath: target, revision: "BASE", rightTitle: L("Working Copy", "工作副本"), vcsType: .svn, remoteSession: remoteSession)
                         }
                     }
                 } else {
-                    openDiffWithRevision(repoPath: repo, filePath: target, revision: "BASE", rightTitle: L("Working Copy", "工作副本"))
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: target, isDirectory: &isDir), isDir.boolValue {
+                        Task {
+                            do {
+                                let diff = try await container.svnProvider.diffText(repoPath: repo, paths: selectedPaths)
+                                if diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    AlertHelper.showInfo(L("No Differences", "无差异"), message: L("No textual changes found in selected folder.", "所选目录没有文本差异。"))
+                                } else {
+                                    let tmp = FileManager.default.temporaryDirectory
+                                        .appendingPathComponent("svn-diff-\(UUID().uuidString.prefix(6)).diff")
+                                    try diff.write(to: tmp, atomically: true, encoding: .utf8)
+                                    NSWorkspace.shared.open(tmp)
+                                }
+                            } catch {
+                                AlertHelper.showError(error)
+                            }
+                        }
+                    } else {
+                        openDiffWithRevision(repoPath: repo, filePath: target, revision: "BASE", rightTitle: L("Working Copy", "工作副本"))
+                    }
                 }
             } else if let file = selectedPaths.first {
-                openDiffWithRevision(repoPath: repo, filePath: file, revision: "HEAD", rightTitle: L("Working Tree", "工作区"))
+                openDiffWithRevision(repoPath: repo, filePath: file, revision: "HEAD", rightTitle: L("Working Tree", "工作区"), remoteSession: remoteSession)
             }
 
         case .diffPrevious:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths),
+            guard let repo = resolveTargetRepo(),
                   let file = selectedPaths.first else { return }
-            openDiffPreviousVersion(repoPath: repo, filePath: file)
+            openDiffPreviousVersion(repoPath: repo, filePath: file, remoteSession: remoteSession)
 
         case .diffLater:
             guard let file = selectedPaths.first else { return }
@@ -438,46 +517,49 @@ final class WindowCoordinator {
             launchDiffFiles(leftPath: later.filePath, rightPath: file, leftTitle: later.fileName, rightTitle: URL(fileURLWithPath: file).lastPathComponent)
 
         case .add:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            let isSvn = vcsType(for: repo) == .svn
-            runTaskWithProgress(title: isSvn ? L("SVN Add", "SVN 添加") : L("Git Add", "添加文件"), repoPath: repo) { _ in
+            guard let repo = resolveTargetRepo() else { return }
+            let isSvn = resolvedVcsType(repo) == .svn
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            runTaskWithProgress(title: isSvn ? L("SVN Add", "SVN 添加") : L("Git Add", "添加文件"), repoPath: repo, remoteSession: remoteSession) { _ in
                 if isSvn {
-                    return try await container.svnProvider.add(repoPath: repo, paths: selectedPaths)
+                    return try await ctx.svnProvider.add(repoPath: repo, paths: selectedPaths)
                 }
-                return try await container.gitProvider.add(repoPath: repo, paths: selectedPaths)
+                return try await ctx.gitProvider.add(repoPath: repo, paths: selectedPaths)
             }
 
         case .delete:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            let isSvn = vcsType(for: repo) == .svn
+            guard let repo = resolveTargetRepo() else { return }
+            let isSvn = resolvedVcsType(repo) == .svn
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             if AlertHelper.confirm(
                 title: L("Delete Files", "删除文件"),
                 message: isSvn
-                    ? L("Schedule selected items for SVN deletion and remove local copies?", "确定从 SVN 版本控制和本地工作副本删除所选文件吗？")
+                    ? L("Schedule selected items for SVN deletion and remove local copies?", "确定从 SVN 版本控制和工作副本删除所选文件吗？")
                     : L("Remove selected files from Git and working directory?", "确定要从 Git 和工作区删除所选文件吗？")
             ) {
-                runTaskWithProgress(title: L("Delete", "删除"), repoPath: repo) { _ in
+                runTaskWithProgress(title: L("Delete", "删除"), repoPath: repo, remoteSession: remoteSession) { _ in
                     if isSvn {
-                        return try await container.svnProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: false)
+                        return try await ctx.svnProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: false)
                     }
-                    return try await container.gitProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: false)
+                    return try await ctx.gitProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: false)
                 }
             }
 
         case .deleteKeepLocal:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            let isSvn = vcsType(for: repo) == .svn
-            runTaskWithProgress(title: L("Delete (Keep Local)", "删除（保留本地拷贝）"), repoPath: repo) { _ in
+            guard let repo = resolveTargetRepo() else { return }
+            let isSvn = resolvedVcsType(repo) == .svn
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            runTaskWithProgress(title: L("Delete (Keep Local)", "删除（保留拷贝）"), repoPath: repo, remoteSession: remoteSession) { _ in
                 if isSvn {
-                    return try await container.svnProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: true)
+                    return try await ctx.svnProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: true)
                 }
-                return try await container.gitProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: true)
+                return try await ctx.gitProvider.remove(repoPath: repo, paths: selectedPaths, keepLocal: true)
             }
 
         case .rename:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths),
+            guard let repo = resolveTargetRepo(),
                   let file = selectedPaths.first else { return }
-            if vcsType(for: repo) == .svn {
+            if resolvedVcsType(repo) == .svn {
                 presentWindow(
                     key: "svn-move-\(file)",
                     title: L("SVN Rename", "SVN 重命名"),
@@ -494,27 +576,31 @@ final class WindowCoordinator {
             }
 
         case .addToIgnore:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            if resolvedVcsType(repo) == .svn {
+                let key = "svn-ignore-\(ctx.windowKeyScope)"
                 presentWindow(
-                    key: "svn-ignore-\(repo)",
-                    title: L("Add to Ignore List", "添加到忽略清单"),
+                    key: key,
+                    title: L("Add to Ignore List", "添加到忽略清单") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""),
                     size: NSSize(width: 500, height: 260),
-                    view: SvnAddToIgnoreWindowView(repoPath: repo, targetPaths: selectedPaths)
+                    remoteSession: remoteSession,
+                    view: SvnAddToIgnoreWindowView(repoPath: repo, targetPaths: selectedPaths, windowKey: key, remoteSession: remoteSession)
                 )
             } else {
                 presentWindow(
-                    key: "ignore-\(repo)",
+                    key: "ignore-\(ctx.windowKeyScope)",
                     title: L("Add to Ignore List", "添加到忽略清单"),
                     size: NSSize(width: 480, height: 240),
-                    view: IgnoreWindowView(repoPath: repo, targetPaths: selectedPaths)
+                    remoteSession: remoteSession,
+                    view: IgnoreWindowView(repoPath: repo, targetPaths: selectedPaths, remoteSession: remoteSession)
                 )
             }
 
         case .repoInfo:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
-                dispatch(action: .svnInfo, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
+                dispatch(action: .svnInfo, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths, remoteSession: remoteSession)
                 return
             }
             presentWindow(
@@ -525,17 +611,18 @@ final class WindowCoordinator {
             )
 
         case .cleanup:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            if vcsType(for: repo) == .svn {
-                dispatch(action: .svnCleanup, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths)
+            guard let repo = resolveTargetRepo() else { return }
+            if resolvedVcsType(repo) == .svn {
+                dispatch(action: .svnCleanup, repoPath: repo, targetDir: targetDir, selectedPaths: selectedPaths, remoteSession: remoteSession)
                 return
             }
-            runTaskWithProgress(title: L("Cleanup (git gc)", "清理 (git gc)"), repoPath: repo) { _ in
-                try await container.gitProvider.cleanup(repoPath: repo)
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            runTaskWithProgress(title: L("Cleanup (git gc)", "清理 (git gc)"), repoPath: repo, remoteSession: remoteSession) { _ in
+                try await ctx.gitProvider.cleanup(repoPath: repo)
             }
 
         case .rebase:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
             presentWindow(
                 key: "rebase-\(repo)",
                 title: L("Interactive Rebase", "交互式变基 (Rebase)") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
@@ -544,16 +631,18 @@ final class WindowCoordinator {
             )
 
         case .cherryPick:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             presentWindow(
-                key: "cherrypick-\(repo)",
-                title: L("Cherry-Pick", "摘取 (Cherry-Pick)") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: "cherrypick-\(ctx.windowKeyScope)",
+                title: L("Cherry-Pick", "摘取 (Cherry-Pick)") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 760, height: 500),
-                view: CherryPickWindowView(repoPath: repo)
+                remoteSession: remoteSession,
+                view: CherryPickWindowView(repoPath: repo, remoteSession: remoteSession)
             )
 
         case .showRefLog:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
             presentWindow(
                 key: "reflog-\(repo)",
                 title: L("RefLog", "操作日志 (RefLog)") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
@@ -562,25 +651,30 @@ final class WindowCoordinator {
             )
 
         case .compareRevisions:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            openCompareRevisions(repoPath: repo, rev1: vcsType(for: repo) == .svn ? "1" : "HEAD~1", rev2: "HEAD")
+            guard let repo = resolveTargetRepo() else { return }
+            openCompareRevisions(repoPath: repo, rev1: resolvedVcsType(repo) == .svn ? "1" : "HEAD~1", rev2: "HEAD", remoteSession: remoteSession)
 
         case .blame:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths),
+            guard let repo = resolveTargetRepo(),
                   let file = selectedPaths.first else { return }
-            if vcsType(for: repo) == .svn {
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            if resolvedVcsType(repo) == .svn {
+                let key = "blame-dlg-\(ctx.windowKeyScope)-\(file)"
                 presentWindow(
-                    key: "blame-dlg-\(file)",
-                    title: L("SVN Blame", "SVN 追溯"),
+                    key: key,
+                    title: L("SVN Blame", "SVN 追溯") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""),
                     size: NSSize(width: 460, height: 240),
-                    view: SvnBlameDialogView(repoPath: repo, filePath: file)
+                    remoteSession: remoteSession,
+                    view: SvnBlameDialogView(repoPath: repo, filePath: file, windowKey: key, remoteSession: remoteSession)
                 )
             } else {
+                let key = "blame-dlg-\(ctx.windowKeyScope)-\(file)"
                 presentWindow(
-                    key: "blame-dlg-\(file)",
-                    title: L("Git Blame", "Git 追溯"),
+                    key: key,
+                    title: L("Git Blame", "Git 追溯") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""),
                     size: NSSize(width: 460, height: 240),
-                    view: BlameDialogView(repoPath: repo, filePath: file)
+                    remoteSession: remoteSession,
+                    view: BlameDialogView(repoPath: repo, filePath: file, windowKey: key, remoteSession: remoteSession)
                 )
             }
 
@@ -614,26 +708,34 @@ final class WindowCoordinator {
         // MARK: - V2 SVN Explicit Actions
 
         case .svnCommit:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
-            let repoRoot = PathUtils.normalize(repo)
-            let targets = Set(selectedPaths.map(PathUtils.normalize))
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            let repoRoot = remoteSession != nil ? PathUtils.normalizeRemotePath(repo) : PathUtils.normalize(repo)
+            let targets = Set(selectedPaths.map { remoteSession != nil ? PathUtils.normalizeRemotePath($0) : PathUtils.normalize($0) })
                 .filter { PathUtils.isPath($0, insideOrEqualTo: repoRoot) }
-            let hasSelectedDirectory = targets.contains { path in
-                var isDirectory: ObjCBool = false
-                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+            let scopePaths: [String]
+            if remoteSession != nil {
+                scopePaths = []
+            } else {
+                let hasSelectedDirectory = targets.contains { path in
+                    var isDirectory: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+                }
+                scopePaths = hasSelectedDirectory && !targets.contains(repoRoot) ? targets.sorted() : []
             }
-            let scopePaths = hasSelectedDirectory && !targets.contains(repoRoot) ? targets.sorted() : []
-            let windowKey = (["svn-commit-\(repo)"] + scopePaths).joined(separator: "\0")
+            let windowKey = (["svn-commit-\(ctx.windowKeyScope)"] + scopePaths).joined(separator: "\0")
             presentWindow(
                 key: windowKey,
-                title: L("SVN Commit", "SVN 提交") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                title: L("SVN Commit", "SVN 提交") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 820, height: 600),
                 autosave: "SvnCommitWindow",
+                remoteSession: remoteSession,
                 view: SvnCommitWindowView(
                     repoPath: repo,
                     preselectedPaths: selectedPaths,
                     scopePaths: scopePaths,
-                    windowKey: windowKey
+                    windowKey: windowKey,
+                    remoteSession: remoteSession
                 )
             )
 
@@ -659,14 +761,16 @@ final class WindowCoordinator {
             )
 
         case .svnUpdate:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             let updateTargets = selectedPaths.isEmpty ? [targetDir] : selectedPaths
             runTaskWithProgress(
-                title: L("SVN Update", "SVN 更新") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
-                repoPath: repo
+                title: L("SVN Update", "SVN 更新") + " — \(ctx.displayRepoTitle)",
+                repoPath: repo,
+                remoteSession: remoteSession
             ) { onLine in
-                try await container.runSvnInteractive(repoPath: repo) { env, auth in
-                    try await container.svnProvider.update(
+                try await container.runSvnInteractive(repoPath: repo, remoteSession: remoteSession) { env, auth in
+                    try await ctx.svnProvider.update(
                         repoPath: repo,
                         options: SvnUpdateOptions(paths: updateTargets),
                         environment: env,
@@ -677,12 +781,15 @@ final class WindowCoordinator {
             }
 
         case .svnUpdateToRevision:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            let key = "svn-uprev-\(ctx.windowKeyScope)"
             presentWindow(
-                key: "svn-uprev-\(repo)",
-                title: L("Update to Revision", "更新至指定版本") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: key,
+                title: L("Update to Revision", "更新至指定版本") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 520, height: 390),
-                view: SvnUpdateToRevisionWindowView(repoPath: repo, selectedPaths: selectedPaths)
+                remoteSession: remoteSession,
+                view: SvnUpdateToRevisionWindowView(repoPath: repo, selectedPaths: selectedPaths, windowKey: key, remoteSession: remoteSession)
             )
 
         case .svnBranchTag:
@@ -718,27 +825,31 @@ final class WindowCoordinator {
             )
 
         case .svnCleanup:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
+            let key = "svn-cleanup-\(ctx.windowKeyScope)"
             presentWindow(
-                key: "svn-cleanup-\(repo)",
-                title: L("SVN Clean up", "SVN 清理") + " — \(URL(fileURLWithPath: repo).lastPathComponent)",
+                key: key,
+                title: L("SVN Clean up", "SVN 清理") + " — \(ctx.displayRepoTitle)",
                 size: NSSize(width: 520, height: 310),
-                view: SvnCleanupWindowView(repoPath: repo, targetPaths: selectedPaths)
+                remoteSession: remoteSession,
+                view: SvnCleanupWindowView(repoPath: repo, targetPaths: selectedPaths, windowKey: key, remoteSession: remoteSession)
             )
 
         case .svnInfo:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
             let target = selectedPaths.first ?? repo
-            openSvnInfo(repoPath: repo, target: target, isRemoteURL: false)
+            openSvnInfo(repoPath: repo, target: target, isRemoteURL: false, remoteSession: remoteSession)
 
         case .svnUpgrade:
-            guard let repo = resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths) else { return }
+            guard let repo = resolveTargetRepo() else { return }
+            let ctx = GitWorkspaceContext(repoPath: repo, remoteSession: remoteSession)
             if AlertHelper.confirm(
                 title: L("Upgrade Working Copy", "升级工作副本"),
                 message: L("Upgrade working copy metadata format to match your installed Subversion version?", "确定要升级此工作副本格式以匹配当前 Subversion 版本吗？")
             ) {
-                runTaskWithProgress(title: L("SVN Upgrade", "SVN 升级工作副本"), repoPath: repo) { onLine in
-                    try await container.svnProvider.upgradeWorkingCopy(
+                runTaskWithProgress(title: L("SVN Upgrade", "SVN 升级工作副本") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""), repoPath: repo, remoteSession: remoteSession) { onLine in
+                    try await ctx.svnProvider.upgradeWorkingCopy(
                         repoPath: repo,
                         onOutputLine: { line, _ in onLine(line) }
                     )
@@ -801,11 +912,19 @@ final class WindowCoordinator {
 
     // MARK: - Helper Presentation Methods
 
-    func presentWindow<V: View>(key: String, title: String, size: NSSize, autosave: String? = nil, view: V) {
+    func presentWindow<V: View>(
+        key: String,
+        title: String,
+        size: NSSize,
+        autosave: String? = nil,
+        remoteSession: RemoteSession? = nil,
+        view: V
+    ) {
         if let existing = controllers[key] {
             existing.showAndFocus()
             return
         }
+        remoteSession?.windowOpened(key: key)
         let ctrl = HostedWindowController(
             title: title,
             size: size,
@@ -813,6 +932,7 @@ final class WindowCoordinator {
             rootView: view
         ) { [weak self] in
             self?.controllers.removeValue(forKey: key)
+            remoteSession?.windowClosed(key: key)
         }
         controllers[key] = ctrl
         ctrl.showAndFocus()
@@ -831,39 +951,51 @@ final class WindowCoordinator {
         )
     }
 
-    func openChangelists(repoPath: String) {
+    func openChangelists(repoPath: String, remoteSession: RemoteSession? = nil) {
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        let key = "changelists-\(ctx.windowKeyScope)"
         presentWindow(
-            key: "changelists-\(repoPath)",
-            title: L("Manage Changelists", "管理变更列表"),
+            key: key,
+            title: L("Manage Changelists", "管理变更列表") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""),
             size: NSSize(width: 480, height: 360),
-            view: ChangelistsWindowView(repoPath: repoPath)
+            remoteSession: remoteSession,
+            view: ChangelistsWindowView(repoPath: ctx.storageScopeKey, windowKey: key)
         )
     }
 
-    func openHiddenFiles(repoPath: String) {
+    func openHiddenFiles(repoPath: String, remoteSession: RemoteSession? = nil) {
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        let key = "hidden-files-\(ctx.windowKeyScope)"
         presentWindow(
-            key: "hidden-files-\(repoPath)",
-            title: L("Hidden Files", "隐藏文件规则"),
+            key: key,
+            title: L("Hidden Files", "隐藏文件规则") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""),
             size: NSSize(width: 520, height: 380),
-            view: HiddenFilesWindowView(repoPath: repoPath)
+            remoteSession: remoteSession,
+            view: HiddenFilesWindowView(repoPath: ctx.storageScopeKey, windowKey: key)
         )
     }
 
-    func openEditNotes(repoPath: String, commitHash: String, currentNote: String) {
+    func openEditNotes(repoPath: String, commitHash: String, currentNote: String, remoteSession: RemoteSession? = nil) {
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        let key = "notes-\(ctx.windowKeyScope)-\(commitHash)"
         presentWindow(
-            key: "notes-\(commitHash)",
-            title: L("Edit Commit Notes", "编辑备注"),
+            key: key,
+            title: L("Edit Commit Notes", "编辑备注") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""),
             size: NSSize(width: 500, height: 320),
-            view: EditNotesWindowView(repoPath: repoPath, commitHash: commitHash, initialNote: currentNote)
+            remoteSession: remoteSession,
+            view: EditNotesWindowView(repoPath: repoPath, commitHash: commitHash, initialNote: currentNote, windowKey: key, remoteSession: remoteSession)
         )
     }
 
-    func openEditCommitMessage(repoPath: String, initialMessage: String, onSaved: @escaping () -> Void) {
+    func openEditCommitMessage(repoPath: String, initialMessage: String, remoteSession: RemoteSession? = nil, onSaved: @escaping () -> Void) {
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        let key = "edit-msg-\(ctx.windowKeyScope)"
         presentWindow(
-            key: "edit-msg-\(repoPath)",
-            title: L("Edit Commit Message", "编辑日志信息"),
+            key: key,
+            title: L("Edit Commit Message", "编辑日志信息") + (remoteSession != nil ? " — \(ctx.displayRepoTitle)" : ""),
             size: NSSize(width: 500, height: 300),
-            view: EditCommitMessageWindowView(repoPath: repoPath, initialMessage: initialMessage, onSaved: onSaved)
+            remoteSession: remoteSession,
+            view: EditCommitMessageWindowView(repoPath: repoPath, initialMessage: initialMessage, windowKey: key, remoteSession: remoteSession, onSaved: onSaved)
         )
     }
 
@@ -873,40 +1005,47 @@ final class WindowCoordinator {
         revision: String,
         ignoreWhitespace: Bool,
         hideAuthorAndDate: Bool,
-        vcsType: VcsType? = nil
+        vcsType: VcsType? = nil,
+        remoteSession: RemoteSession? = nil
     ) {
-        let isRemoteSvn = SvnURLHelper.isRemoteURL(filePath)
-        let resolvedType = vcsType ?? (isRemoteSvn ? .svn : self.vcsType(for: repoPath))
+        let isRemoteSvn = remoteSession == nil && SvnURLHelper.isRemoteURL(filePath)
+        let resolvedType: VcsType = remoteSession?.vcsType ?? vcsType ?? (isRemoteSvn ? .svn : self.vcsType(for: repoPath))
         let displayName = isRemoteSvn ? SvnURLHelper.displayName(of: filePath) : URL(fileURLWithPath: filePath).lastPathComponent
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
         presentWindow(
-            key: "blame-res-\(filePath)-\(revision)",
-            title: L("Blame", "追溯") + ": \(displayName) (\(revision))",
+            key: "blame-res-\(ctx.windowKeyScope)-\(filePath)-\(revision)",
+            title: L("Blame", "追溯") + ": \(displayName) (\(revision))" + (remoteSession != nil ? " [\(remoteSession!.displayHostLabel)]" : ""),
             size: NSSize(width: 920, height: 620),
+            remoteSession: remoteSession,
             view: BlameResultWindowView(
                 repoPath: repoPath,
                 filePath: filePath,
                 revision: revision,
                 ignoreWhitespace: ignoreWhitespace,
                 hideAuthorAndDate: hideAuthorAndDate,
-                vcsType: resolvedType
+                vcsType: resolvedType,
+                remoteSession: remoteSession
             )
         )
     }
 
-    func openCherryPickWithCommits(repoPath: String, commits: [VcsCommit]) {
+    func openCherryPickWithCommits(repoPath: String, commits: [VcsCommit], remoteSession: RemoteSession? = nil) {
         let items = commits.enumerated().map { idx, c in
             GitCherryPickItem(order: idx + 1, hash: c.hash, shortHash: c.shortHash, author: c.author, date: c.date, message: c.subject)
         }
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        let key = "cherrypick-\(ctx.windowKeyScope)-\(UUID().uuidString)"
         presentWindow(
-            key: "cherrypick-\(repoPath)-\(UUID().uuidString)",
-            title: L("Cherry-Pick", "摘取 (Cherry-Pick)") + " — \(URL(fileURLWithPath: repoPath).lastPathComponent)",
+            key: key,
+            title: L("Cherry-Pick", "摘取 (Cherry-Pick)") + " — \(ctx.displayRepoTitle)",
             size: NSSize(width: 760, height: 500),
-            view: CherryPickWindowView(repoPath: repoPath, initialItems: items)
+            remoteSession: remoteSession,
+            view: CherryPickWindowView(repoPath: repoPath, initialItems: items, windowKey: key, remoteSession: remoteSession)
         )
     }
 
-    func openCompareRevisions(repoPath: String, rev1: String, rev2: String) {
-        if vcsType(for: repoPath) == .svn {
+    func openCompareRevisions(repoPath: String, rev1: String, rev2: String, remoteSession: RemoteSession? = nil) {
+        if remoteSession == nil && vcsType(for: repoPath) == .svn {
             presentWindow(
                 key: "svn-compare-\(repoPath)-\(rev1)-\(rev2)",
                 title: L("Compare Revisions", "比较版本") + " — r\(rev1) ↔ r\(rev2)",
@@ -914,11 +1053,15 @@ final class WindowCoordinator {
                 view: SvnCompareRevisionsWindowView(repoPath: repoPath, initialRev1: rev1, initialRev2: rev2)
             )
         } else {
+            let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+            let key = "compare-\(ctx.windowKeyScope)-\(rev1)-\(rev2)"
+            let suffix = remoteSession != nil ? " [\(remoteSession!.displayHostLabel)]" : ""
             presentWindow(
-                key: "compare-\(repoPath)-\(rev1)-\(rev2)",
-                title: L("Compare Revisions", "比较版本") + " — \(rev1.prefix(7)) ↔ \(rev2.prefix(7))",
+                key: key,
+                title: L("Compare Revisions", "比较版本") + " — \(rev1.prefix(7)) ↔ \(rev2.prefix(7))\(suffix)",
                 size: NSSize(width: 780, height: 540),
-                view: CompareRevisionsWindowView(repoPath: repoPath, initialRev1: rev1, initialRev2: rev2)
+                remoteSession: remoteSession,
+                view: CompareRevisionsWindowView(repoPath: repoPath, initialRev1: rev1, initialRev2: rev2, windowKey: key, remoteSession: remoteSession)
             )
         }
     }
@@ -928,32 +1071,40 @@ final class WindowCoordinator {
         url1: String,
         rev1: String = "HEAD",
         url2: String,
-        rev2: String = "HEAD"
+        rev2: String = "HEAD",
+        remoteSession: RemoteSession? = nil
     ) {
         let titleName = "\(SvnURLHelper.displayName(of: url1))@\(rev1) ↔ \(SvnURLHelper.displayName(of: url2))@\(rev2)"
+        let hostSuffix = remoteSession.map { " [\($0.displayHostLabel)]" } ?? ""
+        let scope = remoteSession?.storageKey ?? "local"
         presentWindow(
-            key: "svn-compare-urls-\(url1)-\(rev1)-\(url2)-\(rev2)",
-            title: L("Compare URLs", "路径对比") + " — \(titleName)",
+            key: "svn-compare-urls-\(scope)-\(url1)-\(rev1)-\(url2)-\(rev2)",
+            title: L("Compare URLs", "路径对比") + " — \(titleName)\(hostSuffix)",
             size: NSSize(width: 820, height: 560),
+            remoteSession: remoteSession,
             view: SvnCompareRevisionsWindowView(
                 repoPath: repoPath,
                 initialRev1: rev1,
                 initialRev2: rev2,
                 url1: url1,
-                url2: url2
+                url2: url2,
+                remoteSession: remoteSession
             )
         )
     }
 
-    func openRepoBrowser(repoPath: String, revision: String) {
-        if vcsType(for: repoPath) == .svn {
+    func openRepoBrowser(repoPath: String, revision: String, remoteSession: RemoteSession? = nil) {
+        if remoteSession == nil && vcsType(for: repoPath) == .svn {
             openSvnRepoBrowser(repoPath: repoPath, revision: revision)
         } else {
+            let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+            let suffix = remoteSession != nil ? " [\(remoteSession!.displayHostLabel)]" : ""
             presentWindow(
-                key: "browser-\(repoPath)-\(revision)",
-                title: L("Repo-browser", "版本库浏览器") + " (\(revision))",
+                key: "browser-\(ctx.windowKeyScope)-\(revision)",
+                title: L("Repo-browser", "版本库浏览器") + " (\(revision))\(suffix)",
                 size: NSSize(width: 820, height: 560),
-                view: RepoBrowserWindowView(repoPath: repoPath, initialRevision: revision)
+                remoteSession: remoteSession,
+                view: RepoBrowserWindowView(repoPath: repoPath, initialRevision: revision, remoteSession: remoteSession)
             )
         }
     }
@@ -977,22 +1128,25 @@ final class WindowCoordinator {
         )
     }
 
-    func openSvnLog(repoPath: String?, target: String?) {
-        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+    func openSvnLog(repoPath: String?, target: String?, remoteSession: RemoteSession? = nil) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && (remoteSession != nil || !SvnURLHelper.isRemoteURL($0))) ? $0 : nil }
+        let hostSuffix = remoteSession.map { " [\($0.displayHostLabel)]" } ?? ""
         let suffix: String
         if let target, SvnURLHelper.isRemoteURL(target) {
-            suffix = " — \(SvnURLHelper.displayName(of: target))"
+            suffix = " — \(SvnURLHelper.displayName(of: target))\(hostSuffix)"
         } else if let validRepo {
-            suffix = " — \(URL(fileURLWithPath: validRepo).lastPathComponent)"
+            suffix = " — \(URL(fileURLWithPath: validRepo).lastPathComponent)\(hostSuffix)"
         } else {
-            suffix = ""
+            suffix = hostSuffix
         }
+        let scopePrefix = remoteSession.map { "\($0.storageKey)-" } ?? ""
         presentWindow(
-            key: "svn-log-\(validRepo ?? "")-\(target ?? "")",
+            key: "svn-log-\(scopePrefix)\(validRepo ?? "")-\(target ?? "")",
             title: L("Show Log", "显示日志") + suffix,
             size: NSSize(width: 960, height: 680),
             autosave: "SvnLogWindow",
-            view: SvnLogWindowView(repoPath: validRepo, initialPathFilter: target)
+            remoteSession: remoteSession,
+            view: SvnLogWindowView(repoPath: validRepo, initialPathFilter: target, remoteSession: remoteSession)
         )
     }
 
@@ -1052,15 +1206,19 @@ final class WindowCoordinator {
         )
     }
 
-    func openSvnInfo(repoPath: String?, target: String, isRemoteURL: Bool = false) {
-        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+    func openSvnInfo(repoPath: String?, target: String, isRemoteURL: Bool = false, remoteSession: RemoteSession? = nil) {
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && (remoteSession != nil || !SvnURLHelper.isRemoteURL($0))) ? $0 : nil }
         let effectiveRemote = isRemoteURL || SvnURLHelper.isRemoteURL(target)
         let titleName = effectiveRemote ? SvnURLHelper.displayName(of: target) : URL(fileURLWithPath: target).lastPathComponent
+        let hostSuffix = remoteSession.map { " [\($0.displayHostLabel)]" } ?? ""
+        let scopePrefix = remoteSession.map { "\($0.storageKey)-" } ?? ""
+        let key = "svn-info-\(scopePrefix)\(target)"
         presentWindow(
-            key: "svn-info-\(target)",
-            title: L("SVN Info", "SVN 信息") + " — \(titleName)",
+            key: key,
+            title: L("SVN Info", "SVN 信息") + " — \(titleName)\(hostSuffix)",
             size: NSSize(width: 620, height: 470),
-            view: SvnInfoWindowView(repoPath: validRepo, targetPath: target, isRemoteURL: effectiveRemote)
+            remoteSession: remoteSession,
+            view: SvnInfoWindowView(repoPath: validRepo, targetPath: target, isRemoteURL: effectiveRemote, windowKey: key, remoteSession: remoteSession)
         )
     }
 
@@ -1111,12 +1269,14 @@ final class WindowCoordinator {
         )
     }
 
-    func openRemotes(repoPath: String) {
+    func openRemotes(repoPath: String, remoteSession: RemoteSession? = nil) {
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
         presentWindow(
-            key: "remotes-\(repoPath)",
-            title: L("Manage Remotes", "管理远程") + " — \(URL(fileURLWithPath: repoPath).lastPathComponent)",
+            key: "remotes-\(ctx.windowKeyScope)",
+            title: L("Manage Remotes", "管理远程") + " — \(ctx.displayRepoTitle)",
             size: NSSize(width: 580, height: 380),
-            view: RemotesWindowView(repoPath: repoPath)
+            remoteSession: remoteSession,
+            view: RemotesWindowView(repoPath: repoPath, remoteSession: remoteSession)
         )
     }
 
@@ -1136,11 +1296,16 @@ final class WindowCoordinator {
         filePath: String,
         revision: String,
         rightTitle: String,
-        vcsType: VcsType? = nil
+        vcsType: VcsType? = nil,
+        remoteSession: RemoteSession? = nil
     ) {
-        let isRemote = SvnURLHelper.isRemoteURL(filePath)
-        let isSvn = (vcsType ?? (isRemote ? .svn : self.vcsType(for: repoPath))) == .svn
+        let isRemoteSvn = SvnURLHelper.isRemoteURL(filePath)
+        let effectiveType = remoteSession?.vcsType ?? vcsType ?? (isRemoteSvn ? .svn : self.vcsType(for: repoPath))
+        let isSvn = effectiveType == .svn
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        remoteSession?.beginOperation()
         Task {
+            defer { remoteSession?.endOperation() }
             let ext = URL(fileURLWithPath: filePath).pathExtension
             let name = URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
             let suffix = ext.isEmpty ? "" : ".\(ext)"
@@ -1148,12 +1313,13 @@ final class WindowCoordinator {
                 .appendingPathComponent("\(name)_\(revision.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
             do {
                 if isSvn {
-                    let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
+                    let validRepo = (repoPath.isEmpty || (remoteSession == nil && SvnURLHelper.isRemoteURL(repoPath))) ? nil : repoPath
                     try await AppContainer.shared.runSvnInteractive(
                         repoPath: validRepo,
-                        targetURL: isRemote ? filePath : nil
+                        targetURL: isRemoteSvn ? filePath : nil,
+                        remoteSession: remoteSession
                     ) { env, auth in
-                        try await AppContainer.shared.svnProvider.extractFile(
+                        try await ctx.svnProvider.extractFile(
                             repoPath: validRepo ?? "",
                             path: filePath,
                             revision: revision,
@@ -1162,10 +1328,42 @@ final class WindowCoordinator {
                             auth: auth
                         )
                     }
+                    if let remoteSession, !isRemoteSvn {
+                        let rightTempFile = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("\(name)_WT_\(UUID().uuidString.prefix(6))\(suffix)")
+                        if let workingData = try await remoteSession.svnProvider.readWorkingFile(path: filePath) {
+                            try workingData.write(to: rightTempFile, options: .atomic)
+                        } else {
+                            try Data().write(to: rightTempFile, options: .atomic)
+                        }
+                        launchDiffFiles(
+                            leftPath: tempFile.path,
+                            rightPath: rightTempFile.path,
+                            leftTitle: revision,
+                            rightTitle: "\(rightTitle) [\(remoteSession.displayHostLabel)]"
+                        )
+                    } else {
+                        launchDiffFiles(leftPath: tempFile.path, rightPath: filePath, leftTitle: revision, rightTitle: rightTitle)
+                    }
+                } else if let remoteSession {
+                    try await ctx.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: revision, to: tempFile.path)
+                    let rightTempFile = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("\(name)_WT_\(UUID().uuidString.prefix(6))\(suffix)")
+                    if let workingData = try await ctx.gitProvider.readWorkingFile(path: filePath) {
+                        try workingData.write(to: rightTempFile, options: .atomic)
+                    } else {
+                        try Data().write(to: rightTempFile, options: .atomic)
+                    }
+                    launchDiffFiles(
+                        leftPath: tempFile.path,
+                        rightPath: rightTempFile.path,
+                        leftTitle: revision,
+                        rightTitle: "\(rightTitle) [\(remoteSession.displayHostLabel)]"
+                    )
                 } else {
-                    try await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: revision, to: tempFile.path)
+                    try await ctx.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: revision, to: tempFile.path)
+                    launchDiffFiles(leftPath: tempFile.path, rightPath: filePath, leftTitle: revision, rightTitle: rightTitle)
                 }
-                launchDiffFiles(leftPath: tempFile.path, rightPath: filePath, leftTitle: revision, rightTitle: rightTitle)
             } catch {
                 AlertHelper.showError(error)
             }
@@ -1177,14 +1375,18 @@ final class WindowCoordinator {
         filePath: String,
         leftRev: String,
         rightRev: String,
-        vcsType: VcsType? = nil
+        vcsType: VcsType? = nil,
+        remoteSession: RemoteSession? = nil
     ) {
         if SvnURLHelper.isRemoteURL(filePath) {
-            openDiffBetweenURLs(repoPath: repoPath, leftURL: filePath, leftRev: leftRev, rightURL: filePath, rightRev: rightRev)
+            openDiffBetweenURLs(repoPath: repoPath, leftURL: filePath, leftRev: leftRev, rightURL: filePath, rightRev: rightRev, remoteSession: remoteSession)
             return
         }
-        let isSvn = (vcsType ?? self.vcsType(for: repoPath)) == .svn
+        let isSvn = (remoteSession?.vcsType ?? vcsType ?? self.vcsType(for: repoPath)) == .svn
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        remoteSession?.beginOperation()
         Task {
+            defer { remoteSession?.endOperation() }
             let ext = URL(fileURLWithPath: filePath).pathExtension
             let name = URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
             let suffix = ext.isEmpty ? "" : ".\(ext)"
@@ -1194,12 +1396,13 @@ final class WindowCoordinator {
                 .appendingPathComponent("\(name)_\(rightRev.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
             do {
                 if isSvn {
-                    let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
+                    let validRepo = (repoPath.isEmpty || (remoteSession == nil && SvnURLHelper.isRemoteURL(repoPath))) ? nil : repoPath
                     try await AppContainer.shared.runSvnInteractive(
                         repoPath: validRepo,
-                        targetURL: SvnURLHelper.isRemoteURL(repoPath) ? repoPath : nil
+                        targetURL: (remoteSession == nil && SvnURLHelper.isRemoteURL(repoPath)) ? repoPath : nil,
+                        remoteSession: remoteSession
                     ) { env, auth in
-                        try await AppContainer.shared.svnProvider.extractFile(
+                        try await ctx.svnProvider.extractFile(
                             repoPath: validRepo ?? "",
                             path: filePath,
                             revision: leftRev,
@@ -1207,7 +1410,7 @@ final class WindowCoordinator {
                             environment: env,
                             auth: auth
                         )
-                        try await AppContainer.shared.svnProvider.extractFile(
+                        try await ctx.svnProvider.extractFile(
                             repoPath: validRepo ?? "",
                             path: filePath,
                             revision: rightRev,
@@ -1217,8 +1420,8 @@ final class WindowCoordinator {
                         )
                     }
                 } else {
-                    try await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: leftRev, to: tempLeft.path)
-                    try await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: rightRev, to: tempRight.path)
+                    try await ctx.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: leftRev, to: tempLeft.path)
+                    try await ctx.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: rightRev, to: tempRight.path)
                 }
                 launchDiffFiles(leftPath: tempLeft.path, rightPath: tempRight.path, leftTitle: leftRev, rightTitle: rightRev)
             } catch {
@@ -1232,9 +1435,11 @@ final class WindowCoordinator {
         leftURL: String,
         leftRev: String,
         rightURL: String,
-        rightRev: String
+        rightRev: String,
+        remoteSession: RemoteSession? = nil
     ) {
-        let validRepo = repoPath.flatMap { (!$0.isEmpty && !SvnURLHelper.isRemoteURL($0)) ? $0 : nil }
+        let validRepo = repoPath.flatMap { (!$0.isEmpty && (remoteSession != nil || !SvnURLHelper.isRemoteURL($0))) ? $0 : nil }
+        let activeSvn = remoteSession?.svnProvider ?? AppContainer.shared.svnProvider
         Task {
             let dispName = SvnURLHelper.displayName(of: rightURL)
             let ext = URL(fileURLWithPath: dispName).pathExtension
@@ -1245,8 +1450,8 @@ final class WindowCoordinator {
             let tempRight = FileManager.default.temporaryDirectory
                 .appendingPathComponent("\(stem)_\(rightRev.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
             do {
-                try await AppContainer.shared.runSvnInteractive(repoPath: validRepo, targetURL: leftURL) { env, auth in
-                    try await AppContainer.shared.svnProvider.extractFile(
+                try await AppContainer.shared.runSvnInteractive(repoPath: validRepo, targetURL: leftURL, remoteSession: remoteSession) { env, auth in
+                    try await activeSvn.extractFile(
                         repoPath: validRepo ?? "",
                         path: leftURL,
                         revision: leftRev,
@@ -1255,8 +1460,8 @@ final class WindowCoordinator {
                         auth: auth
                     )
                 }
-                try await AppContainer.shared.runSvnInteractive(repoPath: validRepo, targetURL: rightURL) { env, auth in
-                    try await AppContainer.shared.svnProvider.extractFile(
+                try await AppContainer.shared.runSvnInteractive(repoPath: validRepo, targetURL: rightURL, remoteSession: remoteSession) { env, auth in
+                    try await activeSvn.extractFile(
                         repoPath: validRepo ?? "",
                         path: rightURL,
                         revision: rightRev,
@@ -1277,18 +1482,95 @@ final class WindowCoordinator {
         }
     }
 
-    func openDiffPreviousVersion(repoPath: String, filePath: String) {
-        if vcsType(for: repoPath) == .svn {
+    func openDiffPreviousVersion(repoPath: String, filePath: String, remoteSession: RemoteSession? = nil) {
+        let effectiveVcs = remoteSession?.vcsType ?? vcsType(for: repoPath)
+        if effectiveVcs == .svn {
+            let activeSvn = remoteSession?.svnProvider ?? AppContainer.shared.svnProvider
             Task {
-                if let prevRev = try? await AppContainer.shared.svnProvider.previousRevision(of: filePath, repoPath: repoPath) {
-                    openDiffBetweenRevisions(repoPath: repoPath, filePath: filePath, leftRev: prevRev, rightRev: "BASE")
+                if let prevRev = try? await activeSvn.previousRevision(of: filePath, repoPath: repoPath) {
+                    openDiffBetweenRevisions(repoPath: repoPath, filePath: filePath, leftRev: prevRev, rightRev: "BASE", vcsType: .svn, remoteSession: remoteSession)
                 } else {
                     AlertHelper.showInfo(L("No Previous Version", "没有前一版本"), message: L("Could not determine an earlier SVN revision for this file.", "无法找到该文件的更早 SVN 修订版本。"))
                 }
             }
         } else {
-            openDiffBetweenRevisions(repoPath: repoPath, filePath: filePath, leftRev: "HEAD~1", rightRev: "HEAD")
+            openDiffBetweenRevisions(repoPath: repoPath, filePath: filePath, leftRev: "HEAD~1", rightRev: "HEAD", remoteSession: remoteSession)
         }
+    }
+
+    func openWorkingFile(repoPath: String, filePath: String, remoteSession: RemoteSession? = nil) {
+        guard let remoteSession else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: filePath))
+            return
+        }
+        remoteSession.beginOperation()
+        Task {
+            defer { remoteSession.endOperation() }
+            do {
+                let data: Data?
+                if remoteSession.vcsType == .svn {
+                    data = try await remoteSession.svnProvider.readWorkingFile(path: filePath)
+                } else {
+                    data = try await remoteSession.gitProvider.readWorkingFile(path: filePath)
+                }
+                guard let data else {
+                    AlertHelper.showInfo(L("File Not Found", "文件不存在"), message: filePath)
+                    return
+                }
+                let url = URL(fileURLWithPath: filePath)
+                let ext = url.pathExtension
+                let stem = url.deletingPathExtension().lastPathComponent
+                let suffix = ext.isEmpty ? "" : ".\(ext)"
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("\(stem)_remote_\(UUID().uuidString.prefix(6))\(suffix)")
+                try data.write(to: tempURL, options: .atomic)
+                NSWorkspace.shared.open(tempURL)
+            } catch {
+                AlertHelper.showError(error)
+            }
+        }
+    }
+
+    func compareTwoWorkingFiles(
+        repoPath: String,
+        leftPath: String,
+        rightPath: String,
+        leftTitle: String,
+        rightTitle: String,
+        remoteSession: RemoteSession? = nil
+    ) {
+        guard let remoteSession else {
+            launchDiffFiles(leftPath: leftPath, rightPath: rightPath, leftTitle: leftTitle, rightTitle: rightTitle)
+            return
+        }
+        remoteSession.beginOperation()
+        Task {
+            defer { remoteSession.endOperation() }
+            do {
+                let leftTemp = try await writeRemoteWorkingFileToTemp(path: leftPath, session: remoteSession)
+                let rightTemp = try await writeRemoteWorkingFileToTemp(path: rightPath, session: remoteSession)
+                launchDiffFiles(leftPath: leftTemp.path, rightPath: rightTemp.path, leftTitle: leftTitle, rightTitle: rightTitle)
+            } catch {
+                AlertHelper.showError(error)
+            }
+        }
+    }
+
+    private func writeRemoteWorkingFileToTemp(path: String, session: RemoteSession) async throws -> URL {
+        let url = URL(fileURLWithPath: path)
+        let ext = url.pathExtension
+        let stem = url.deletingPathExtension().lastPathComponent
+        let suffix = ext.isEmpty ? "" : ".\(ext)"
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(stem)_cmp_\(UUID().uuidString.prefix(6))\(suffix)")
+        let data: Data
+        if session.vcsType == .svn {
+            data = try await session.svnProvider.readWorkingFile(path: path) ?? Data()
+        } else {
+            data = try await session.gitProvider.readWorkingFile(path: path) ?? Data()
+        }
+        try data.write(to: tempURL, options: .atomic)
+        return tempURL
     }
 
     func launchDiffFiles(leftPath: String, rightPath: String, leftTitle: String, rightTitle: String) {
@@ -1320,18 +1602,34 @@ final class WindowCoordinator {
     func runTaskWithProgress(
         title: String,
         repoPath: String?,
+        remoteSession: RemoteSession? = nil,
         operation: @escaping @Sendable (@escaping @Sendable (String) -> Void) async throws -> VcsCommandResult
     ) {
-        let model = TaskProgressModel(title: title, repoPath: repoPath, operation: operation)
-        let key = "task-\(UUID().uuidString)"
-        let ctrl = HostedWindowController(
+        let model = TaskProgressModel(
             title: title,
+            repoPath: repoPath,
+            isRemote: remoteSession != nil,
+            remoteSession: remoteSession,
+            operation: operation
+        )
+        let key = "task-\(UUID().uuidString)"
+        let windowTitle: String
+        if let repoPath, let remoteSession {
+            let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+            windowTitle = "\(title) — \(ctx.displayRepoTitle)"
+        } else {
+            windowTitle = title
+        }
+        remoteSession?.windowOpened(key: key)
+        let ctrl = HostedWindowController(
+            title: windowTitle,
             size: NSSize(width: 580, height: 320),
             rootView: TaskProgressWindowView(model: model) { [weak self] in
                 self?.controllers[key]?.close()
             }
         ) { [weak self] in
             self?.controllers.removeValue(forKey: key)
+            remoteSession?.windowClosed(key: key)
         }
         controllers[key] = ctrl
         ctrl.showAndFocus()

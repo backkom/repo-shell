@@ -205,6 +205,12 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(decoded.repositories.count, 1)
         XCTAssertEqual(decoded.repositories[0].path, "/tmp/legacy-repo")
         XCTAssertFalse(decoded.repositories[0].isStarred)
+        XCTAssertEqual(decoded.repositories[0].starCount, 0)
+
+        let legacyStarredJSON = #"{"path":"/tmp/starred-repo","isStarred":true}"#
+        let decodedStarred = try JSONDecoder().decode(RepositoryEntry.self, from: XCTUnwrap(legacyStarredJSON.data(using: .utf8)))
+        XCTAssertEqual(decodedStarred.starCount, 1)
+        XCTAssertTrue(decodedStarred.isStarred)
         XCTAssertEqual(decoded.preferences.diffToolId, "bcomp")
         XCTAssertTrue(decoded.preferences.hasCompletedSetupWizard)
         XCTAssertEqual(decoded.preferences.topLevelMenuActions, AppPreferences.defaultTopLevelMenuActions)
@@ -276,27 +282,39 @@ final class ServicesTests: XCTestCase {
         let storageDir = dir.appendingPathComponent("storage", isDirectory: true)
         let workspace = dir.appendingPathComponent("workspace", isDirectory: true)
         let alpha = workspace.appendingPathComponent("alpha", isDirectory: true)
+        let beta = workspace.appendingPathComponent("beta", isDirectory: true)
         let zeta = workspace.appendingPathComponent("zeta", isDirectory: true)
         try FileManager.default.createDirectory(at: alpha.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: beta.appendingPathComponent(".git"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: zeta.appendingPathComponent(".git"), withIntermediateDirectories: true)
 
         let storage = SharedStorage(baseDirectoryURL: storageDir)
         let mgr = RepositoryManager(storage: storage)
         let initial = mgr.addWorkspaceRoot(at: workspace.path, maxDepth: 2)
-        XCTAssertEqual(initial.map(\.name), ["alpha", "zeta"])
+        XCTAssertEqual(initial.map(\.name), ["alpha", "beta", "zeta"])
 
+        let alphaEntry = try XCTUnwrap(initial.first(where: { $0.name == "alpha" }))
+        let betaEntry = try XCTUnwrap(initial.first(where: { $0.name == "beta" }))
         let zetaEntry = try XCTUnwrap(initial.first(where: { $0.name == "zeta" }))
-        mgr.toggleStar(id: zetaEntry.id)
 
-        let afterStar = storage.loadConfig().repositories
-        XCTAssertEqual(afterStar.map(\.name), ["zeta", "alpha"])
-        XCTAssertTrue(afterStar[0].isStarred)
-        XCTAssertFalse(afterStar[1].isStarred)
+        mgr.setStarCount(id: zetaEntry.id, count: 2)
+        mgr.setStarCount(id: betaEntry.id, count: 5) // clamps to 3
+        mgr.setStarCount(id: alphaEntry.id, count: 1)
 
+        let afterStars = storage.loadConfig().repositories
+        XCTAssertEqual(afterStars.map(\.name), ["beta", "zeta", "alpha"])
+        XCTAssertEqual(afterStars.map(\.starCount), [3, 2, 1])
+        XCTAssertTrue(afterStars.allSatisfy(\.isStarred))
+
+        mgr.setStarCount(id: alphaEntry.id, count: -1) // clamps to 0
+        XCTAssertEqual(storage.loadConfig().repositories.last?.starCount, 0)
+        XCTAssertEqual(storage.loadConfig().repositories.last?.isStarred, false)
+
+        mgr.setStarCount(id: alphaEntry.id, count: 1)
         let afterRescan = mgr.rescanWorkspaceRoots()
-        XCTAssertEqual(afterRescan.map(\.name), ["zeta", "alpha"])
-        XCTAssertEqual(afterRescan[0].id, zetaEntry.id)
-        XCTAssertTrue(afterRescan[0].isStarred)
+        XCTAssertEqual(afterRescan.map(\.name), ["beta", "zeta", "alpha"])
+        XCTAssertEqual(afterRescan.map(\.starCount), [3, 2, 1])
+        XCTAssertEqual(afterRescan[0].id, betaEntry.id)
     }
 
     func testSemanticVersionComparisonAndGitHubReleaseParsing() async throws {

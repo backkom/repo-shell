@@ -35,17 +35,36 @@ private final class SvnTransientLineBuffer: @unchecked Sendable {
 public final class SvnProvider: VcsProvider, @unchecked Sendable {
     public let vcsType: VcsType = .svn
     public let capabilities: VcsCapability = .svnDefault
+    public let backend: any SvnExecutionBackend
+    public var isRemote: Bool { backend.isRemote }
 
     private let preferencesProvider: @Sendable () -> AppPreferences
 
-    public init(preferencesProvider: @escaping @Sendable () -> AppPreferences = { AppPreferences() }) {
+    public convenience init(
+        preferencesProvider: @escaping @Sendable () -> AppPreferences = { SharedStorage.shared.loadConfig().preferences },
+        bundle: Bundle = .main
+    ) {
+        self.init(
+            backend: LocalSvnExecutionBackend(preferencesProvider: preferencesProvider, bundle: bundle),
+            preferencesProvider: preferencesProvider
+        )
+    }
+
+    public init(
+        backend: any SvnExecutionBackend,
+        preferencesProvider: @escaping @Sendable () -> AppPreferences = { AppPreferences() }
+    ) {
+        self.backend = backend
         self.preferencesProvider = preferencesProvider
     }
 
     // MARK: - Executable & Command Runner
 
     public func resolvedExecutable() throws -> ResolvedSvnExecutable {
-        try SvnExecutableResolver.resolve(preferences: preferencesProvider())
+        if let local = backend as? LocalSvnExecutionBackend {
+            return try local.resolvedExecutable()
+        }
+        return try SvnExecutableResolver.resolve(preferences: preferencesProvider())
     }
 
     public func svnVersion() async -> String? {
@@ -54,6 +73,17 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
             of: resolved.executableURL,
             extraEnvironment: resolved.extraEnvironment
         )
+    }
+
+    private func normalizePath(_ path: String) -> String {
+        backend.isRemote ? PathUtils.normalizeRemotePath(path) : PathUtils.normalize(path)
+    }
+
+    private func normalizedWorkingDirectory(_ workingDirectory: String?) -> String? {
+        guard let workingDirectory else { return nil }
+        let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !SvnURLHelper.isRemoteURL(trimmed) else { return nil }
+        return normalizePath(trimmed)
     }
 
     private static func normalizedWorkingDirectoryURL(_ workingDirectory: String?) -> URL? {
@@ -74,11 +104,8 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         isNetworkOperation: Bool = false,
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> VcsCommandResult {
-        let resolved = try resolvedExecutable()
-        return try await runToolCommand(
-            executableURL: resolved.executableURL,
+        try await runToolCommand(
             toolName: "svn",
-            extraEnvironment: resolved.extraEnvironment,
             arguments: arguments,
             workingDirectory: workingDirectory,
             environment: environment,
@@ -91,20 +118,54 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
     }
 
     @discardableResult
+    public func runSvnWithTempFileArgument(
+        argumentsBeforeFile: [String],
+        argumentsAfterFile: [String] = [],
+        fileContent: String,
+        workingDirectory: String? = nil,
+        environment: [String: String]? = nil,
+        auth: SvnAuthOverrides = SvnAuthOverrides(),
+        nonInteractive: Bool = true,
+        isNetworkOperation: Bool = false,
+        onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
+    ) async throws -> VcsCommandResult {
+        let before = argumentsBeforeFile
+        var after = argumentsAfterFile
+        if nonInteractive && !before.contains("--non-interactive") && !after.contains("--non-interactive") {
+            after.append("--non-interactive")
+        }
+        after.append(contentsOf: auth.cliArguments)
+
+        let safeArgs = before + ["<file>"] + after
+        let rawDisplay = (["svn"] + safeArgs).joined(separator: " ")
+        let safeDisplay = SvnAuthOverrides.redactPassword(in: rawDisplay)
+
+        return try await executeWithNetworkRetries(
+            safeDisplay: safeDisplay,
+            isNetworkOperation: isNetworkOperation,
+            onOutputLine: onOutputLine
+        ) { lineHandler in
+            try await backend.runToolWithTempFileArgument(
+                toolName: "svn",
+                argumentsBeforeFile: before,
+                argumentsAfterFile: after,
+                fileContent: fileContent,
+                workingDirectory: normalizedWorkingDirectory(workingDirectory),
+                environment: environment ?? [:],
+                onOutputLine: lineHandler
+            )
+        }
+    }
+
+    @discardableResult
     public func runSvnmucc(
         arguments: [String],
         environment: [String: String]? = nil,
         auth: SvnAuthOverrides = SvnAuthOverrides(),
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> VcsCommandResult {
-        let resolved = try resolvedExecutable()
-        guard let svnmuccURL = resolved.svnmuccURL else {
-            throw VcsError.executableNotFound("svnmucc binary not found near \(resolved.executableURL.path)")
-        }
-        return try await runToolCommand(
-            executableURL: svnmuccURL,
+        try await runToolCommand(
             toolName: "svnmucc",
-            extraEnvironment: resolved.extraEnvironment,
             arguments: arguments,
             workingDirectory: nil,
             environment: environment,
@@ -117,9 +178,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
     }
 
     private func runToolCommand(
-        executableURL: URL,
         toolName: String,
-        extraEnvironment: [String: String],
         arguments: [String],
         workingDirectory: String?,
         environment: [String: String]?,
@@ -135,18 +194,31 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         }
         args.append(contentsOf: auth.cliArguments)
 
-        var mergedEnv = extraEnvironment
-        mergedEnv["LC_ALL"] = "en_US.UTF-8"
-        if let environment {
-            for (k, v) in environment {
-                mergedEnv[k] = v
-            }
-        }
-
-        let workURL = Self.normalizedWorkingDirectoryURL(workingDirectory)
         let rawDisplay = ([toolName] + args).joined(separator: " ")
         let safeDisplay = SvnAuthOverrides.redactPassword(in: rawDisplay)
 
+        return try await executeWithNetworkRetries(
+            safeDisplay: safeDisplay,
+            isNetworkOperation: isNetworkOperation,
+            onOutputLine: onOutputLine
+        ) { lineHandler in
+            try await backend.runTool(
+                toolName: toolName,
+                arguments: args,
+                workingDirectory: normalizedWorkingDirectory(workingDirectory),
+                environment: environment ?? [:],
+                standardInput: standardInputData,
+                onOutputLine: lineHandler
+            )
+        }
+    }
+
+    private func executeWithNetworkRetries(
+        safeDisplay: String,
+        isNetworkOperation: Bool,
+        onOutputLine: (@Sendable (String, Bool) -> Void)?,
+        operation: ((@Sendable (String, Bool) -> Void)?) async throws -> ProcessOutput
+    ) async throws -> VcsCommandResult {
         let backoffsNs: [UInt64] = isNetworkOperation ? [400_000_000, 1_000_000_000] : []
         let lineBuffer = SvnTransientLineBuffer()
         var attempt = 0
@@ -166,14 +238,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
 
         while true {
             try Task.checkCancellation()
-            let output: ProcessOutput = try await ProcessRunner.run(
-                executableURL: executableURL,
-                arguments: args,
-                workingDirectory: workURL,
-                environment: mergedEnv,
-                standardInputData: standardInputData,
-                onOutputLine: lineHandler
-            )
+            let output = try await operation(lineHandler)
 
             if output.exitCode == 0 {
                 lineBuffer.clear()
@@ -211,57 +276,27 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         auth: SvnAuthOverrides = SvnAuthOverrides(),
         outputFileURL: URL
     ) async throws {
-        let resolved = try resolvedExecutable()
         var args = arguments
         if !args.contains("--non-interactive") {
             args.append("--non-interactive")
         }
         args.append(contentsOf: auth.cliArguments)
 
-        var mergedEnv = ProcessInfo.processInfo.environment
-        for (k, v) in resolved.extraEnvironment { mergedEnv[k] = v }
-        mergedEnv["LC_ALL"] = "en_US.UTF-8"
-        if let environment {
-            for (k, v) in environment { mergedEnv[k] = v }
-        }
-
-        let fm = FileManager.default
-        let parent = outputFileURL.deletingLastPathComponent()
-        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        fm.createFile(atPath: outputFileURL.path, contents: nil)
-
-        let outHandle = try FileHandle(forWritingTo: outputFileURL)
-        defer { try? outHandle.close() }
-
-        let errPipe = Pipe()
-        let process = Process()
-        process.executableURL = resolved.executableURL
-        process.arguments = args
-        process.environment = mergedEnv
-        if let workURL = Self.normalizedWorkingDirectoryURL(workingDirectory) {
-            process.currentDirectoryURL = workURL
-        }
-        process.standardOutput = outHandle
-        process.standardError = errPipe
-
         let safeDisplay = SvnAuthOverrides.redactPassword(in: (["svn"] + args).joined(separator: " "))
+        let out = try await backend.runSvnRawToFile(
+            arguments: args,
+            workingDirectory: normalizedWorkingDirectory(workingDirectory),
+            environment: environment ?? [:],
+            outputFileURL: outputFileURL
+        )
 
-        let (status, stderrText): (Int32, String) = try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try process.run()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    let errStr = String(data: errData, encoding: .utf8) ?? ""
-                    cont.resume(returning: (process.terminationStatus, errStr))
-                } catch {
-                    cont.resume(throwing: error)
-                }
-            }
-        }
-
-        guard status == 0 else {
-            throw VcsError.commandFailed(command: safeDisplay, exitCode: status, stderr: stderrText, stdout: "")
+        guard out.exitCode == 0 else {
+            throw VcsError.commandFailed(
+                command: safeDisplay,
+                exitCode: out.exitCode,
+                stderr: out.stderrString,
+                stdout: ""
+            )
         }
     }
 
@@ -290,14 +325,14 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
     }
 
     private func resolveTargetArgs(_ paths: [String], repoPath: String) -> [String] {
-        let normRepo = PathUtils.normalize(repoPath)
+        let normRepo = normalizePath(repoPath)
         let list = paths.isEmpty ? ["."] : paths
         return list.map { raw -> String in
             if !raw.hasPrefix("/") {
                 let clean = (raw.isEmpty || raw == ".") ? "." : raw
                 return clean == "." ? "." : escapePegPath(clean)
             }
-            let norm = PathUtils.normalize(raw)
+            let norm = normalizePath(raw)
             if norm == normRepo {
                 return "."
             }
@@ -315,8 +350,8 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         if !path.hasPrefix("/") {
             return path == "." ? "." : escapePegPath(path)
         }
-        let normRepo = PathUtils.normalize(repoPath)
-        let norm = PathUtils.normalize(path)
+        let normRepo = normalizePath(repoPath)
+        let norm = normalizePath(path)
         if norm == normRepo { return "." }
         if let rel = PathUtils.relativePath(of: norm, inside: normRepo), !rel.isEmpty {
             return escapePegPath(rel)
@@ -327,6 +362,20 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
     // MARK: - VcsProvider Core Conformance
 
     public func detectRepositoryRoot(for path: String) async -> String? {
+        if backend.isRemote {
+            let norm = PathUtils.normalizeRemotePath(path)
+            if let res = try? await runSvn(
+                arguments: ["info", "--show-item", "wc-root", escapePegPath(norm)],
+                workingDirectory: norm
+            ) {
+                let wcRoot = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !wcRoot.isEmpty {
+                    return PathUtils.normalizeRemotePath(wcRoot)
+                }
+            }
+            return nil
+        }
+
         let fm = FileManager.default
         var current = URL(fileURLWithPath: PathUtils.normalize(path))
         var isDir: ObjCBool = false
@@ -362,8 +411,16 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         return topMostSvnDir.map { PathUtils.normalize($0) }
     }
 
+    public func readWorkingFile(path: String, maxBytes: Int = 32 * 1024 * 1024) async throws -> Data? {
+        try await backend.readFile(path: path, maxBytes: maxBytes)
+    }
+
+    public func deleteWorkingFiles(paths: [String], insideRepo repoPath: String, useTrash: Bool) async throws {
+        try await backend.deleteFiles(paths: paths, insideRepo: repoPath, useTrash: useTrash)
+    }
+
     public func status(repoPath: String, options: VcsStatusOptions) async throws -> VcsStatusResult {
-        let norm = PathUtils.normalize(repoPath)
+        let norm = normalizePath(repoPath)
         async let infoTask = info(target: norm, workingDirectory: norm)
         async let statusTask = detailedStatus(
             repoPath: norm,
@@ -701,21 +758,19 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         auth: SvnAuthOverrides = SvnAuthOverrides(),
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> VcsCommandResult {
-        let normRepo = PathUtils.normalize(repoPath)
+        let normRepo = normalizePath(repoPath)
         var autoAddDirs: [String] = []
         if depth == .empty && !autoAddPaths.isEmpty {
-            let fm = FileManager.default
             for raw in autoAddPaths {
                 let absPath: String
                 if raw.hasPrefix("/") {
-                    absPath = PathUtils.normalize(raw)
+                    absPath = normalizePath(raw)
                 } else if raw.isEmpty || raw == "." {
                     absPath = normRepo
                 } else {
-                    absPath = PathUtils.normalize("\(normRepo)/\(raw)")
+                    absPath = normalizePath("\(normRepo)/\(raw)")
                 }
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: absPath, isDirectory: &isDir), isDir.boolValue {
+                if await backend.pathIsDirectory(absPath) {
                     autoAddDirs.append(raw)
                 }
             }
@@ -755,19 +810,14 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         }
 
         // Write commit message via temp UTF-8 file (`-F`) so newlines/quotes/Unicode never break.
-        let msgURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reposhell-svn-msg-\(UUID().uuidString).txt")
-        try message.write(to: msgURL, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: msgURL) }
-
-        var args = ["commit", "-F", msgURL.path, "--encoding", "UTF-8"]
+        var afterArgs = ["--encoding", "UTF-8"]
         if let depth {
-            args.append(contentsOf: ["--depth", depth.rawValue])
+            afterArgs.append(contentsOf: ["--depth", depth.rawValue])
         }
-        if keepLocks { args.append("--no-unlock") }
-        if keepChangelists { args.append("--keep-changelists") }
+        if keepLocks { afterArgs.append("--no-unlock") }
+        if keepChangelists { afterArgs.append("--keep-changelists") }
         if let changelist, !changelist.isEmpty {
-            args.append(contentsOf: ["--changelist", changelist])
+            afterArgs.append(contentsOf: ["--changelist", changelist])
         }
         if !paths.isEmpty {
             let resolvedCommit = resolveTargetArgs(paths, repoPath: repoPath)
@@ -777,11 +827,13 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
             for item in resolvedAutoAdd + resolvedCommit where seen.insert(item).inserted {
                 merged.append(item)
             }
-            args.append(contentsOf: merged)
+            afterArgs.append(contentsOf: merged)
         }
 
-        return try await runSvn(
-            arguments: args,
+        return try await runSvnWithTempFileArgument(
+            argumentsBeforeFile: ["commit", "-F"],
+            argumentsAfterFile: afterArgs,
+            fileContent: message,
             workingDirectory: repoPath,
             environment: environment,
             auth: auth,
@@ -985,28 +1037,25 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         auth: SvnAuthOverrides = SvnAuthOverrides(),
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> VcsCommandResult {
-        let msgURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reposhell-svn-copy-msg-\(UUID().uuidString).txt")
-        try message.write(to: msgURL, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: msgURL) }
-
-        var args = ["copy", "-F", msgURL.path, "--encoding", "UTF-8"]
-        if makeParents { args.append("--parents") }
+        var afterArgs = ["--encoding", "UTF-8"]
+        if makeParents { afterArgs.append("--parents") }
         if let revision, !revision.isEmpty {
-            args.append(contentsOf: ["-r", cleanRevision(revision)])
+            afterArgs.append(contentsOf: ["-r", cleanRevision(revision)])
         }
-        let isRemote = SvnURLHelper.isRemoteURL(source)
-        let validRepoPath = Self.normalizedWorkingDirectoryURL(repoPath)?.path
-        if let validRepoPath, !isRemote {
-            args.append(normalizePathOrURL(source, repoPath: validRepoPath))
+        let isRemoteSource = SvnURLHelper.isRemoteURL(source)
+        let validRepoPath = normalizedWorkingDirectory(repoPath)
+        if let validRepoPath, !isRemoteSource {
+            afterArgs.append(normalizePathOrURL(source, repoPath: validRepoPath))
         } else {
-            args.append(escapePegPath(source))
+            afterArgs.append(escapePegPath(source))
         }
-        args.append(escapePegPath(destinationURL))
+        afterArgs.append(escapePegPath(destinationURL))
 
-        return try await runSvn(
-            arguments: args,
-            workingDirectory: isRemote ? nil : validRepoPath,
+        return try await runSvnWithTempFileArgument(
+            argumentsBeforeFile: ["copy", "-F"],
+            argumentsAfterFile: afterArgs,
+            fileContent: message,
+            workingDirectory: isRemoteSource ? nil : validRepoPath,
             environment: environment,
             auth: auth,
             isNetworkOperation: true,
@@ -1564,15 +1613,15 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         value: String,
         recursive: Bool = false
     ) async throws -> VcsCommandResult {
-        let valURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reposhell-svn-prop-\(UUID().uuidString).txt")
-        try value.write(to: valURL, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: valURL) }
-
-        var args = ["propset", name, "-F", valURL.path]
-        if recursive { args.append("-R") }
-        args.append(normalizePathOrURL(target, repoPath: repoPath))
-        return try await runSvn(arguments: args, workingDirectory: repoPath)
+        var afterArgs: [String] = []
+        if recursive { afterArgs.append("-R") }
+        afterArgs.append(normalizePathOrURL(target, repoPath: repoPath))
+        return try await runSvnWithTempFileArgument(
+            argumentsBeforeFile: ["propset", name, "-F"],
+            argumentsAfterFile: afterArgs,
+            fileContent: value,
+            workingDirectory: repoPath
+        )
     }
 
     public func deleteProperty(
@@ -1674,21 +1723,18 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         environment: [String: String]? = nil,
         auth: SvnAuthOverrides = SvnAuthOverrides()
     ) async throws -> VcsCommandResult {
-        let msgURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reposhell-svn-revlog-\(UUID().uuidString).txt")
-        try newMessage.write(to: msgURL, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: msgURL) }
-
-        var args = ["propset", "--revprop", "-r", cleanRevision(revision), "svn:log", "-F", msgURL.path]
-        let validWorkDir = Self.normalizedWorkingDirectoryURL(repoPath)?.path
+        var afterArgs: [String] = []
+        let validWorkDir = normalizedWorkingDirectory(repoPath)
         if let targetURL, !targetURL.isEmpty {
-            args.append(escapePegPath(targetURL))
+            afterArgs.append(escapePegPath(targetURL))
         } else if let repoPath, SvnURLHelper.isRemoteURL(repoPath) {
-            args.append(escapePegPath(repoPath))
+            afterArgs.append(escapePegPath(repoPath))
         }
 
-        return try await runSvn(
-            arguments: args,
+        return try await runSvnWithTempFileArgument(
+            argumentsBeforeFile: ["propset", "--revprop", "-r", cleanRevision(revision), "svn:log", "-F"],
+            argumentsAfterFile: afterArgs,
+            fileContent: newMessage,
             workingDirectory: validWorkDir,
             environment: environment,
             auth: auth,
@@ -1767,8 +1813,13 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
 
         let rawContent: String
         if !isRemote, revision == nil && (revisionRange?.isEmpty ?? true) {
-            let absTarget = target.hasPrefix("/") ? PathUtils.normalize(target) : PathUtils.normalize("\(validRepoPath ?? "")/\(target)")
-            rawContent = (try? String(contentsOfFile: absTarget, encoding: .utf8)) ?? ""
+            let absTarget = target.hasPrefix("/") ? normalizePath(target) : normalizePath("\(validRepoPath ?? "")/\(target)")
+            if backend.isRemote {
+                let data = try? await backend.readFile(path: absTarget, maxBytes: 16 * 1024 * 1024)
+                rawContent = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            } else {
+                rawContent = (try? String(contentsOfFile: absTarget, encoding: .utf8)) ?? ""
+            }
         } else {
             let catRes = try await runSvn(
                 arguments: catArgs,

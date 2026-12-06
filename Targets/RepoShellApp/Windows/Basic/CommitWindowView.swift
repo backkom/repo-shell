@@ -36,6 +36,11 @@ enum CommitActionMode: String, CaseIterable {
 struct CommitWindowView: View {
     let repoPath: String
     let preselectedPaths: [String]
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var branchName: String = ""
     @State private var upstreamBranch: String?
@@ -104,6 +109,10 @@ struct CommitWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let session = context.remoteSession {
+                RemoteSessionBanner(session: session)
+            }
+
             if repoState == .merging {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -112,10 +121,22 @@ struct CommitWindowView: View {
                         .font(.subheadline)
                     Spacer()
                     Button(L("Resolve…", "解决…")) {
-                        AppContainer.shared.windowCoordinator.dispatch(action: .resolveConflicts, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                        AppContainer.shared.windowCoordinator.dispatch(
+                            action: .resolveConflicts,
+                            repoPath: repoPath,
+                            targetDir: repoPath,
+                            selectedPaths: [],
+                            remoteSession: remoteSession
+                        )
                     }
                     Button(L("Abort Merge", "放弃合并")) {
-                        AppContainer.shared.windowCoordinator.dispatch(action: .abortMerge, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                        AppContainer.shared.windowCoordinator.dispatch(
+                            action: .abortMerge,
+                            repoPath: repoPath,
+                            targetDir: repoPath,
+                            selectedPaths: [],
+                            remoteSession: remoteSession
+                        )
                     }
                 }
                 .padding(.horizontal, 12)
@@ -146,11 +167,11 @@ struct CommitWindowView: View {
                 }
                 Spacer()
                 Button(L("Manage Changelists…", "变更列表…")) {
-                    AppContainer.shared.windowCoordinator.openChangelists(repoPath: repoPath)
+                    AppContainer.shared.windowCoordinator.openChangelists(repoPath: repoPath, remoteSession: remoteSession)
                 }
                 .controlSize(.small)
                 Button(L("Hidden Files…", "隐藏规则…")) {
-                    AppContainer.shared.windowCoordinator.openHiddenFiles(repoPath: repoPath)
+                    AppContainer.shared.windowCoordinator.openHiddenFiles(repoPath: repoPath, remoteSession: remoteSession)
                 }
                 .controlSize(.small)
                 Button {
@@ -283,6 +304,7 @@ struct CommitWindowView: View {
                                 detailColumnTitle: L("Changes", "变更"),
                                 vcsType: .git,
                                 changelists: changelists,
+                                isRemote: context.isRemote,
                                 onDoubleClick: { row in
                                     openDiffOrFile(row)
                                 },
@@ -381,7 +403,7 @@ struct CommitWindowView: View {
 
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "commit-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: "commit-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
 
@@ -414,13 +436,16 @@ struct CommitWindowView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .task {
-            lastObservedSnapshotStatuses = AppContainer.shared.storage.loadStatusSnapshot(for: repoPath)?.fileStatuses
+            if !context.isRemote {
+                lastObservedSnapshotStatuses = AppContainer.shared.storage.loadStatusSnapshot(for: repoPath)?.fileStatuses
+            }
             await reload(notifyStatusEngine: true)
         }
         .onDisappear {
-            AppContainer.shared.triggerRefresh(repoPath: repoPath)
+            context.triggerLocalRefreshIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: AppConstants.DistributedNotification.statusDidUpdate.cfName)) { note in
+            guard !context.isRemote else { return }
             let normRepo = PathUtils.normalize(repoPath)
             if let rawUpdated = note.userInfo?["repoPath"] as? String,
                PathUtils.normalize(rawUpdated) != normRepo {
@@ -436,13 +461,18 @@ struct CommitWindowView: View {
 
     private func openDiffOrFile(_ row: CommitFileRow) {
         if row.status == .untracked {
-            NSWorkspace.shared.open(URL(fileURLWithPath: row.absolutePath))
+            AppContainer.shared.windowCoordinator.openWorkingFile(
+                repoPath: repoPath,
+                filePath: row.absolutePath,
+                remoteSession: remoteSession
+            )
         } else {
             AppContainer.shared.windowCoordinator.openDiffWithRevision(
                 repoPath: repoPath,
                 filePath: row.absolutePath,
                 revision: "HEAD",
-                rightTitle: L("Working Tree", "工作区")
+                rightTitle: L("Working Tree", "工作区"),
+                remoteSession: remoteSession
             )
         }
     }
@@ -452,11 +482,27 @@ struct CommitWindowView: View {
         case .diff(let row):
             openDiffOrFile(row)
         case .diffPrevious(let row):
-            AppContainer.shared.windowCoordinator.openDiffPreviousVersion(repoPath: repoPath, filePath: row.absolutePath)
+            AppContainer.shared.windowCoordinator.openDiffPreviousVersion(
+                repoPath: repoPath,
+                filePath: row.absolutePath,
+                remoteSession: remoteSession
+            )
         case .showLog(let row):
-            AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .showLog,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: [row.absolutePath],
+                remoteSession: remoteSession
+            )
         case .blame(let row):
-            AppContainer.shared.windowCoordinator.dispatch(action: .blame, repoPath: repoPath, targetDir: repoPath, selectedPaths: [row.absolutePath])
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .blame,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: [row.absolutePath],
+                remoteSession: remoteSession
+            )
         case .update:
             break
         case .add(let rows):
@@ -465,7 +511,7 @@ struct CommitWindowView: View {
             guard !targets.isEmpty else { return }
             Task {
                 do {
-                    _ = try await AppContainer.shared.gitProvider.add(repoPath: repoPath, paths: targets)
+                    _ = try await context.gitProvider.add(repoPath: repoPath, paths: targets)
                 } catch {
                     AlertHelper.showError(error)
                     return
@@ -495,7 +541,7 @@ struct CommitWindowView: View {
             ) else { return }
             Task {
                 do {
-                    _ = try await AppContainer.shared.gitProvider.revert(repoPath: repoPath, paths: targets)
+                    _ = try await context.gitProvider.revert(repoPath: repoPath, paths: targets)
                 } catch {
                     AlertHelper.showError(error)
                 }
@@ -505,20 +551,32 @@ struct CommitWindowView: View {
             CommitFileDeletionHelper.confirmAndDelete(
                 rows: rows,
                 repoPath: repoPath,
-                vcsType: .git
+                vcsType: .git,
+                remoteSession: remoteSession
             ) {
                 await reload(notifyStatusEngine: true)
             }
         case .addToIgnore(let rows):
-            AppContainer.shared.windowCoordinator.dispatch(action: .addToIgnore, repoPath: repoPath, targetDir: repoPath, selectedPaths: rows.map(\.absolutePath))
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .addToIgnore,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: rows.map(\.absolutePath),
+                remoteSession: remoteSession
+            )
         case .hideFiles(let rows):
-            _ = try? AppContainer.shared.hiddenFilesStore.addRules(rows.map(\.relativePath), for: repoPath)
-            hiddenRules = AppContainer.shared.hiddenFilesStore.loadRules(for: repoPath)
+            _ = try? AppContainer.shared.hiddenFilesStore.addRules(rows.map(\.relativePath), for: context.storageScopeKey)
+            hiddenRules = AppContainer.shared.hiddenFilesStore.loadRules(for: context.storageScopeKey)
         case .moveToChangelist(let rows, let clID):
-            changelists = (try? AppContainer.shared.changelistStore.moveFiles(rows.map(\.relativePath), toChangelistID: clID, for: repoPath)) ?? changelists
+            changelists = (try? AppContainer.shared.changelistStore.moveFiles(rows.map(\.relativePath), toChangelistID: clID, for: context.storageScopeKey)) ?? changelists
         case .openFile(let row):
-            NSWorkspace.shared.open(URL(fileURLWithPath: row.absolutePath))
+            AppContainer.shared.windowCoordinator.openWorkingFile(
+                repoPath: repoPath,
+                filePath: row.absolutePath,
+                remoteSession: remoteSession
+            )
         case .revealInFinder(let rows):
+            guard !context.isRemote else { return }
             NSWorkspace.shared.activateFileViewerSelecting(rows.map { URL(fileURLWithPath: $0.absolutePath) })
         case .copyPaths(let rows):
             NSPasteboard.general.clearContents()
@@ -530,8 +588,9 @@ struct CommitWindowView: View {
         isLoading = true
         defer { isLoading = false }
 
-        changelists = AppContainer.shared.changelistStore.load(for: repoPath)
-        hiddenRules = AppContainer.shared.hiddenFilesStore.loadRules(for: repoPath)
+        let scopeKey = context.storageScopeKey
+        changelists = AppContainer.shared.changelistStore.load(for: scopeKey)
+        hiddenRules = AppContainer.shared.hiddenFilesStore.loadRules(for: scopeKey)
         recentMessages = AppContainer.shared.recentHistoryStore.load().commitMessages
 
         let prefs = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences
@@ -540,7 +599,7 @@ struct CommitWindowView: View {
         }
 
         do {
-            let res = try await AppContainer.shared.gitProvider.status(
+            let res = try await context.gitProvider.status(
                 repoPath: repoPath,
                 options: VcsStatusOptions(includeIgnored: false, includeUntracked: true, includeLineStats: true)
             )
@@ -555,7 +614,7 @@ struct CommitWindowView: View {
             repoState = res.repoState
             items = res.items
             if notifyStatusEngine {
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                context.triggerLocalRefreshIfNeeded()
             }
 
             let normRepo = PathUtils.normalize(repoPath)
@@ -600,7 +659,7 @@ struct CommitWindowView: View {
 
     private func insertSignOff() {
         Task {
-            let gp = AppContainer.shared.gitProvider
+            let gp = context.gitProvider
             let name = await gp.getGlobalConfigValue(key: "user.name")
             let email = await gp.getGlobalConfigValue(key: "user.email")
             let displayName = name.isEmpty ? NSFullUserName() : name
@@ -615,7 +674,7 @@ struct CommitWindowView: View {
 
     private func loadLastCommitMessage() {
         Task {
-            if let commits = try? await AppContainer.shared.gitProvider.log(repoPath: repoPath, query: VcsLogQuery(limit: 1)),
+            if let commits = try? await context.gitProvider.log(repoPath: repoPath, query: VcsLogQuery(limit: 1)),
                let head = commits.first {
                 message = head.body.isEmpty ? head.subject : "\(head.subject)\n\n\(head.body)"
             }
@@ -662,10 +721,14 @@ struct CommitWindowView: View {
 
         AppContainer.shared.recentHistoryStore.recordCommitMessage(msg)
 
+        remoteSession?.beginOperation()
         Task {
-            defer { isSubmitting = false }
+            defer {
+                isSubmitting = false
+                remoteSession?.endOperation()
+            }
             do {
-                _ = try await AppContainer.shared.gitProvider.commit(
+                _ = try await context.gitProvider.commit(
                     repoPath: repoPath,
                     options: VcsCommitOptions(
                         message: msg,
@@ -675,14 +738,20 @@ struct CommitWindowView: View {
                         stageSelectedPaths: repoState != .merging
                     )
                 )
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                AppContainer.shared.windowCoordinator.closeWindow(key: "commit-\(repoPath)")
+                context.triggerLocalRefreshIfNeeded()
+                AppContainer.shared.windowCoordinator.closeWindow(key: "commit-\(context.windowKeyScope)")
 
                 switch mode {
                 case .commit:
                     break
                 case .commitAndPushDialog:
-                    AppContainer.shared.windowCoordinator.dispatch(action: .gitPush, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                    AppContainer.shared.windowCoordinator.dispatch(
+                        action: .gitPush,
+                        repoPath: repoPath,
+                        targetDir: repoPath,
+                        selectedPaths: [],
+                        remoteSession: remoteSession
+                    )
                 case .commitAndPush:
                     await performDirectPush(branchName: currentBranch, upstreamBranch: currentUpstream)
                 }
@@ -694,11 +763,17 @@ struct CommitWindowView: View {
 
     private func performDirectPush(branchName: String, upstreamBranch: String?) async {
         guard !branchName.isEmpty, !branchName.hasPrefix("HEAD (") else {
-            AppContainer.shared.windowCoordinator.dispatch(action: .gitPush, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .gitPush,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: [],
+                remoteSession: remoteSession
+            )
             return
         }
 
-        let remotes = (try? await AppContainer.shared.gitProvider.listRemotes(repoPath: repoPath)) ?? []
+        let remotes = (try? await context.gitProvider.listRemotes(repoPath: repoPath)) ?? []
         var targetRemote: String?
         var targetRemoteBranch: String = branchName
         var shouldSetUpstream = false
@@ -718,7 +793,13 @@ struct CommitWindowView: View {
         }
 
         guard let remote = targetRemote, !remote.isEmpty else {
-            AppContainer.shared.windowCoordinator.dispatch(action: .gitPush, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+            AppContainer.shared.windowCoordinator.dispatch(
+                action: .gitPush,
+                repoPath: repoPath,
+                targetDir: repoPath,
+                selectedPaths: [],
+                remoteSession: remoteSession
+            )
             return
         }
 
@@ -727,12 +808,14 @@ struct CommitWindowView: View {
             branchMappings: [GitPushBranchMapping(localBranch: branchName, remoteBranch: targetRemoteBranch, isSelected: true)],
             setUpstream: shouldSetUpstream
         )
-        let env = AppContainer.shared.authEnv(for: repoPath)
+        let env = context.authEnv
+        let provider = context.gitProvider
         AppContainer.shared.windowCoordinator.runTaskWithProgress(
             title: L("Git Push", "Git 推送"),
-            repoPath: repoPath
+            repoPath: repoPath,
+            remoteSession: remoteSession
         ) { log in
-            try await AppContainer.shared.gitProvider.push(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in
+            try await provider.push(repoPath: repoPath, options: opts, extraEnv: env) { line, _ in
                 log(line)
             }
         }

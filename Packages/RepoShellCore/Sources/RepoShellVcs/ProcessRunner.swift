@@ -5,6 +5,12 @@ public struct ProcessOutput: Sendable {
     public let stdoutData: Data
     public let stderrData: Data
 
+    public init(exitCode: Int32, stdoutData: Data, stderrData: Data) {
+        self.exitCode = exitCode
+        self.stdoutData = stdoutData
+        self.stderrData = stderrData
+    }
+
     public var stdoutString: String {
         String(data: stdoutData, encoding: .utf8)
             ?? String(decoding: stdoutData, as: UTF8.self)

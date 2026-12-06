@@ -4,6 +4,8 @@ import RepoShellVcs
 
 struct CompareRevisionsWindowView: View {
     let repoPath: String
+    let windowKey: String?
+    let remoteSession: RemoteSession?
 
     @State private var rev1: String
     @State private var rev2: String
@@ -11,18 +13,33 @@ struct CompareRevisionsWindowView: View {
     @State private var selection: Set<String> = []
     @State private var isLoading = false
 
-    init(repoPath: String, initialRev1: String = "HEAD~1", initialRev2: String = "HEAD") {
+    init(
+        repoPath: String,
+        initialRev1: String = "HEAD~1",
+        initialRev2: String = "HEAD",
+        windowKey: String? = nil,
+        remoteSession: RemoteSession? = nil
+    ) {
         self.repoPath = repoPath
+        self.windowKey = windowKey
+        self.remoteSession = remoteSession
         _rev1 = State(initialValue: initialRev1)
         _rev2 = State(initialValue: initialRev2)
     }
 
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(L("Revision 1:", "版本 1：")).font(.caption).foregroundColor(.secondary)
-                    RefSelectionPicker(repoPath: repoPath, selectedRef: $rev1, allowHEAD: true)
+                    RefSelectionPicker(repoPath: repoPath, selectedRef: $rev1, allowHEAD: true, remoteSession: remoteSession)
                 }
                 Button {
                     let tmp = rev1
@@ -35,7 +52,7 @@ struct CompareRevisionsWindowView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(L("Revision 2:", "版本 2：")).font(.caption).foregroundColor(.secondary)
-                    RefSelectionPicker(repoPath: repoPath, selectedRef: $rev2, allowHEAD: true)
+                    RefSelectionPicker(repoPath: repoPath, selectedRef: $rev2, allowHEAD: true, remoteSession: remoteSession)
                 }
 
                 Button(L("Compare", "比较")) {
@@ -69,18 +86,18 @@ struct CompareRevisionsWindowView: View {
                         .contentShape(Rectangle())
                         .onListRowDoubleClick {
                             let abs = PathUtils.normalize("\(repoPath)/\(item.path)")
-                            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(repoPath: repoPath, filePath: abs, leftRev: rev1, rightRev: rev2)
+                            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(repoPath: repoPath, filePath: abs, leftRev: rev1, rightRev: rev2, remoteSession: remoteSession)
                         }
                         .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
                         .tag(item.path)
                         .contextMenu {
                         Button(L("Diff", "比较")) {
                             let abs = PathUtils.normalize("\(repoPath)/\(item.path)")
-                            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(repoPath: repoPath, filePath: abs, leftRev: rev1, rightRev: rev2)
+                            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(repoPath: repoPath, filePath: abs, leftRev: rev1, rightRev: rev2, remoteSession: remoteSession)
                         }
                         Button(L("Show Log", "显示日志")) {
                             let abs = PathUtils.normalize("\(repoPath)/\(item.path)")
-                            AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [abs])
+                            AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [abs], remoteSession: remoteSession)
                         }
                         Button(L("Copy Path", "拷贝路径到剪贴板")) {
                             NSPasteboard.general.clearContents()
@@ -102,7 +119,7 @@ struct CompareRevisionsWindowView: View {
                 }
                 .disabled(selection.isEmpty)
                 Button(L("Close", "关闭")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "compare-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "compare-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
             }
@@ -115,16 +132,17 @@ struct CompareRevisionsWindowView: View {
         guard !rev1.isEmpty, !rev2.isEmpty else { return }
         isLoading = true
         defer { isLoading = false }
-        diffs = (try? await AppContainer.shared.gitProvider.diffRevisions(repoPath: repoPath, rev1: rev1, rev2: rev2)) ?? []
+        diffs = (try? await context.gitProvider.diffRevisions(repoPath: repoPath, rev1: rev1, rev2: rev2)) ?? []
     }
 
     private func exportSelected() {
         guard let destFolder = AlertHelper.pickFolder(title: L("Export Selected Changed Files To", "选择导出目录")) else { return }
         let selectedFiles = diffs.filter { selection.contains($0.path) }
+        let gp = context.gitProvider
         Task {
             for file in selectedFiles {
                 let target = destFolder.appendingPathComponent(file.path)
-                try? await AppContainer.shared.gitProvider.extractFile(repoPath: repoPath, path: file.path, revision: rev2, to: target.path)
+                try? await gp.extractFile(repoPath: repoPath, path: file.path, revision: rev2, to: target.path)
             }
         }
     }

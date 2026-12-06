@@ -4,6 +4,8 @@ import RepoShellVcs
 
 struct CherryPickWindowView: View {
     let repoPath: String
+    let windowKey: String?
+    let remoteSession: RemoteSession?
 
     @State private var items: [GitCherryPickItem]
     @State private var commitSHAInput: String = ""
@@ -12,13 +14,27 @@ struct CherryPickWindowView: View {
     @State private var repoState: VcsRepoState = .normal
     @State private var isBusy = false
 
-    init(repoPath: String, initialItems: [GitCherryPickItem] = []) {
+    init(
+        repoPath: String,
+        initialItems: [GitCherryPickItem] = [],
+        windowKey: String? = nil,
+        remoteSession: RemoteSession? = nil
+    ) {
         self.repoPath = repoPath
+        self.windowKey = windowKey
+        self.remoteSession = remoteSession
         _items = State(initialValue: initialItems)
+    }
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             HStack(spacing: 10) {
                 TextField(L("Commit SHA or revision to add…", "输入提交 SHA 或版本添加到队列…"), text: $commitSHAInput)
                     .textFieldStyle(.roundedBorder)
@@ -26,7 +42,7 @@ struct CherryPickWindowView: View {
                 Button(L("Add", "添加"), action: addCommitFromInput)
                     .disabled(commitSHAInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 Button(L("Pick from Log…", "从日志选择…")) {
-                    AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                    AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [], remoteSession: remoteSession)
                 }
             }
             .padding()
@@ -38,7 +54,7 @@ struct CherryPickWindowView: View {
                         .font(.subheadline)
                     Spacer()
                     Button(L("Resolve…", "解决…")) {
-                        AppContainer.shared.windowCoordinator.dispatch(action: .resolveConflicts, repoPath: repoPath, targetDir: repoPath, selectedPaths: [])
+                        AppContainer.shared.windowCoordinator.dispatch(action: .resolveConflicts, repoPath: repoPath, targetDir: repoPath, selectedPaths: [], remoteSession: remoteSession)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -105,7 +121,7 @@ struct CherryPickWindowView: View {
                     .buttonStyle(.borderedProminent)
                 } else {
                     Button(L("Cancel", "取消")) {
-                        AppContainer.shared.windowCoordinator.closeWindow(key: "cherrypick-\(repoPath)")
+                        AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "cherrypick-\(context.windowKeyScope)")
                     }
                     .keyboardShortcut(.escape, modifiers: [])
 
@@ -119,8 +135,8 @@ struct CherryPickWindowView: View {
             }
             .padding()
         }
-        .onAppear {
-            repoState = AppContainer.shared.gitProvider.detectRepoState(repoPath: repoPath)
+        .task {
+            repoState = await context.gitProvider.detectRepoStateAsync(repoPath: repoPath)
         }
     }
 
@@ -128,8 +144,9 @@ struct CherryPickWindowView: View {
         let rev = commitSHAInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rev.isEmpty else { return }
         commitSHAInput = ""
+        let gp = context.gitProvider
         Task {
-            if let found = try? await AppContainer.shared.gitProvider.log(repoPath: repoPath, query: VcsLogQuery(revisionRange: rev, limit: 1)),
+            if let found = try? await gp.log(repoPath: repoPath, query: VcsLogQuery(revisionRange: rev, limit: 1)),
                let first = found.first {
                 appendCommit(first)
             } else {
@@ -155,15 +172,17 @@ struct CherryPickWindowView: View {
         let hashes = items.map { $0.hash }
         let nc = noCommit
         let rx = recordOrigin
+        let ctx = context
+        let gp = ctx.gitProvider
         Task {
             defer { isBusy = false }
             do {
-                _ = try await AppContainer.shared.gitProvider.cherryPick(repoPath: repoPath, commits: hashes, noCommit: nc, recordOrigin: rx)
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                repoState = AppContainer.shared.gitProvider.detectRepoState(repoPath: repoPath)
+                _ = try await gp.cherryPick(repoPath: repoPath, commits: hashes, noCommit: nc, recordOrigin: rx)
+                ctx.triggerLocalRefreshIfNeeded()
+                repoState = await gp.detectRepoStateAsync(repoPath: repoPath)
                 AlertHelper.showInfo(L("Cherry-Pick Completed", "摘取完成"), message: L("Selected commits applied.", "所选提交已成功应用。"))
             } catch {
-                repoState = AppContainer.shared.gitProvider.detectRepoState(repoPath: repoPath)
+                repoState = await gp.detectRepoStateAsync(repoPath: repoPath)
                 AlertHelper.showError(error)
             }
         }
@@ -171,14 +190,16 @@ struct CherryPickWindowView: View {
 
     private func runControl(_ action: CherryPickControlAction) {
         isBusy = true
+        let ctx = context
+        let gp = ctx.gitProvider
         Task {
             defer { isBusy = false }
             do {
-                _ = try await AppContainer.shared.gitProvider.cherryPickControl(repoPath: repoPath, action: action)
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
-                repoState = AppContainer.shared.gitProvider.detectRepoState(repoPath: repoPath)
+                _ = try await gp.cherryPickControl(repoPath: repoPath, action: action)
+                ctx.triggerLocalRefreshIfNeeded()
+                repoState = await gp.detectRepoStateAsync(repoPath: repoPath)
             } catch {
-                repoState = AppContainer.shared.gitProvider.detectRepoState(repoPath: repoPath)
+                repoState = await gp.detectRepoStateAsync(repoPath: repoPath)
                 AlertHelper.showError(error)
             }
         }

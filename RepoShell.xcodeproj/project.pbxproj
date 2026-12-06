@@ -11,6 +11,7 @@
 		66F3912B2A6E1C9E813C6829 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B0A218368B5BC0066AC54D8; };
 		4DAB7D7B575576E6FAD7A0C6 /* AppUpdateController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA10662246A0DA28C9789AA4; };
 		6795E40CCFB283B7E72C8C07 /* CommitFilesTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CB4BC9BF89FCC69BF46D60A; };
+		7622EAE79DE0C2B0B8B3886B /* RemoteWorkspaceContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BE6FE0DD6037E3310CC807A; };
 		4C2A221BBD73CCEB22C5FCCD /* SharedUIComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7460AD5139615E2CD0B5D112; };
 		DFE3B53590CE8334CA8C8BAF /* WindowCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92DBA2D3FD82FBF35E107291; };
 		6FCADFB6BEED21836F74E474 /* WindowHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0FD9D048521105B0C5B66EB; };
@@ -34,6 +35,7 @@
 		43F49207C3FF2362D9AD6889 /* GitTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7675E838DDDDAAA3B870B8AF; };
 		003D7476DB3B55B765F1346D /* MainWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 213DE6277D262C66E6A11B92; };
 		94A6DD4EE952F25788102B8E /* QuickActionsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B23DF4A95F91E0C261E5CB26; };
+		6DD05A1EDBE86EC9815869DE /* RemoteSSHFolderSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500986BD7D28F3C1D79C4E8C; };
 		6CF1D0D7AEC4FEE661A80673 /* RepositoriesTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E19487D08B4B921C2FF3A7AF; };
 		FB96AB2F23BA113AE788F5FB /* SetupWizardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 650A5C0C5E68CCE017455615; };
 		E93F976A6751EF0DF47FB1DD /* SvnTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55DD9EEAD5C699C08325D623; };
@@ -119,6 +121,7 @@
 		5B0A218368B5BC0066AC54D8 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Core/AppDelegate.swift"; sourceTree = "<group>"; };
 		CA10662246A0DA28C9789AA4 /* AppUpdateController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Core/AppUpdateController.swift"; sourceTree = "<group>"; };
 		6CB4BC9BF89FCC69BF46D60A /* CommitFilesTableView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Core/CommitFilesTableView.swift"; sourceTree = "<group>"; };
+		1BE6FE0DD6037E3310CC807A /* RemoteWorkspaceContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Core/RemoteWorkspaceContext.swift"; sourceTree = "<group>"; };
 		7460AD5139615E2CD0B5D112 /* SharedUIComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Core/SharedUIComponents.swift"; sourceTree = "<group>"; };
 		92DBA2D3FD82FBF35E107291 /* WindowCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Core/WindowCoordinator.swift"; sourceTree = "<group>"; };
 		B0FD9D048521105B0C5B66EB /* WindowHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Core/WindowHost.swift"; sourceTree = "<group>"; };
@@ -142,6 +145,7 @@
 		7675E838DDDDAAA3B870B8AF /* GitTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Windows/Main/GitTabView.swift"; sourceTree = "<group>"; };
 		213DE6277D262C66E6A11B92 /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Windows/Main/MainWindowView.swift"; sourceTree = "<group>"; };
 		B23DF4A95F91E0C261E5CB26 /* QuickActionsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Windows/Main/QuickActionsTabView.swift"; sourceTree = "<group>"; };
+		500986BD7D28F3C1D79C4E8C /* RemoteSSHFolderSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Windows/Main/RemoteSSHFolderSheet.swift"; sourceTree = "<group>"; };
 		E19487D08B4B921C2FF3A7AF /* RepositoriesTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Windows/Main/RepositoriesTabView.swift"; sourceTree = "<group>"; };
 		650A5C0C5E68CCE017455615 /* SetupWizardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Windows/Main/SetupWizardView.swift"; sourceTree = "<group>"; };
 		55DD9EEAD5C699C08325D623 /* SvnTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Targets/RepoShellApp/Windows/Main/SvnTabView.swift"; sourceTree = "<group>"; };
@@ -232,6 +236,7 @@
 				5B0A218368B5BC0066AC54D8,
 				CA10662246A0DA28C9789AA4,
 				6CB4BC9BF89FCC69BF46D60A,
+				1BE6FE0DD6037E3310CC807A,
 				7460AD5139615E2CD0B5D112,
 				92DBA2D3FD82FBF35E107291,
 				B0FD9D048521105B0C5B66EB,
@@ -255,6 +260,7 @@
 				7675E838DDDDAAA3B870B8AF,
 				213DE6277D262C66E6A11B92,
 				B23DF4A95F91E0C261E5CB26,
+				500986BD7D28F3C1D79C4E8C,
 				E19487D08B4B921C2FF3A7AF,
 				650A5C0C5E68CCE017455615,
 				55DD9EEAD5C699C08325D623,
@@ -487,6 +493,7 @@
 				66F3912B2A6E1C9E813C6829,
 				4DAB7D7B575576E6FAD7A0C6,
 				6795E40CCFB283B7E72C8C07,
+				7622EAE79DE0C2B0B8B3886B,
 				4C2A221BBD73CCEB22C5FCCD,
 				DFE3B53590CE8334CA8C8BAF,
 				6FCADFB6BEED21836F74E474,
@@ -510,6 +517,7 @@
 				43F49207C3FF2362D9AD6889,
 				003D7476DB3B55B765F1346D,
 				94A6DD4EE952F25788102B8E,
+				6DD05A1EDBE86EC9815869DE,
 				6CF1D0D7AEC4FEE661A80673,
 				FB96AB2F23BA113AE788F5FB,
 				E93F976A6751EF0DF47FB1DD,

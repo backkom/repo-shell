@@ -5,6 +5,8 @@ import RepoShellVcs
 struct BlameDialogView: View {
     let repoPath: String
     let filePath: String
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
 
     @State private var revision: String = "HEAD"
     @State private var ignoreWhitespace: Bool = false
@@ -12,6 +14,9 @@ struct BlameDialogView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             Form {
                 Text(URL(fileURLWithPath: filePath).lastPathComponent)
                     .font(.headline)
@@ -25,20 +30,21 @@ struct BlameDialogView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "blame-dlg-\(filePath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "blame-dlg-\(filePath)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Blame", "追溯")) {
                     let rev = revision.isEmpty ? "HEAD" : revision
                     let iw = ignoreWhitespace
                     let hide = hideAuthorAndDate
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "blame-dlg-\(filePath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "blame-dlg-\(filePath)")
                     AppContainer.shared.windowCoordinator.openBlameResult(
                         repoPath: repoPath,
                         filePath: filePath,
                         revision: rev,
                         ignoreWhitespace: iw,
-                        hideAuthorAndDate: hide
+                        hideAuthorAndDate: hide,
+                        remoteSession: remoteSession
                     )
                 }
                 .buttonStyle(.borderedProminent)
@@ -56,6 +62,7 @@ struct BlameResultWindowView: View {
     let ignoreWhitespace: Bool
     let hideAuthorAndDate: Bool
     var vcsType: VcsType = .git
+    var remoteSession: RemoteSession? = nil
 
     @State private var lines: [VcsBlameLine] = []
     @State private var filteredLines: [VcsBlameLine] = []
@@ -68,6 +75,9 @@ struct BlameResultWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             HStack(spacing: 10) {
                 FileTypeIconView(path: filePath)
                 Text(SvnURLHelper.isRemoteURL(filePath) ? filePath : (PathUtils.relativePath(of: filePath, inside: repoPath) ?? filePath))
@@ -140,7 +150,7 @@ struct BlameResultWindowView: View {
                                 }
                                 if vcsType == .git {
                                     Button(L("Diff Commit with Previous", "对比该提交前后差异")) {
-                                        AppContainer.shared.windowCoordinator.openCompareRevisions(repoPath: repoPath, rev1: "\(line.commitHash)^", rev2: line.commitHash)
+                                        AppContainer.shared.windowCoordinator.openCompareRevisions(repoPath: repoPath, rev1: "\(line.commitHash)^", rev2: line.commitHash, remoteSession: remoteSession)
                                     }
                                 }
                             }
@@ -187,14 +197,16 @@ struct BlameResultWindowView: View {
             defer { isLoading = false }
             do {
                 let loaded: [VcsBlameLine]
-                let isRemoteFile = SvnURLHelper.isRemoteURL(filePath)
+                let isRemoteFile = remoteSession == nil && SvnURLHelper.isRemoteURL(filePath)
+                let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
                 if vcsType == .svn || isRemoteFile {
-                    let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
+                    let validRepo = (repoPath.isEmpty || (remoteSession == nil && SvnURLHelper.isRemoteURL(repoPath))) ? nil : repoPath
                     loaded = try await AppContainer.shared.runSvnInteractive(
                         repoPath: validRepo,
-                        targetURL: isRemoteFile ? filePath : nil
+                        targetURL: isRemoteFile ? filePath : nil,
+                        remoteSession: remoteSession
                     ) { env, auth in
-                        try await AppContainer.shared.svnProvider.svnBlame(
+                        try await ctx.svnProvider.svnBlame(
                             repoPath: validRepo,
                             target: filePath,
                             revision: revision == "WORKING" ? nil : revision,
@@ -204,7 +216,7 @@ struct BlameResultWindowView: View {
                         )
                     }
                 } else {
-                    loaded = try await AppContainer.shared.gitProvider.blame(
+                    loaded = try await ctx.gitProvider.blame(
                         repoPath: repoPath,
                         path: filePath,
                         revision: revision,
@@ -221,11 +233,11 @@ struct BlameResultWindowView: View {
     }
 
     private func openLogForFile() {
-        let validRepo = (repoPath.isEmpty || SvnURLHelper.isRemoteURL(repoPath)) ? nil : repoPath
-        if vcsType == .svn || SvnURLHelper.isRemoteURL(filePath) {
-            AppContainer.shared.windowCoordinator.openSvnLog(repoPath: validRepo, target: filePath)
+        let validRepo = (repoPath.isEmpty || (remoteSession == nil && SvnURLHelper.isRemoteURL(repoPath))) ? nil : repoPath
+        if vcsType == .svn || (remoteSession == nil && SvnURLHelper.isRemoteURL(filePath)) {
+            AppContainer.shared.windowCoordinator.openSvnLog(repoPath: validRepo, target: filePath, remoteSession: remoteSession)
         } else {
-            AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [filePath])
+            AppContainer.shared.windowCoordinator.dispatch(action: .showLog, repoPath: repoPath, targetDir: repoPath, selectedPaths: [filePath], remoteSession: remoteSession)
         }
     }
 

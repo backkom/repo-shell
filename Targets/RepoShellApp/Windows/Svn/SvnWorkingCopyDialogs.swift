@@ -236,6 +236,12 @@ struct SvnCreateRepoWindowView: View {
 struct SvnUpdateToRevisionWindowView: View {
     let repoPath: String
     let selectedPaths: [String]
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var useHead: Bool = true
     @State private var revision: String = ""
@@ -248,6 +254,9 @@ struct SvnUpdateToRevisionWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             Form {
                 Section(header: Text(L("Target Revision", "目标版本"))) {
                     Toggle(L("Update to HEAD (Latest)", "更新到最新版本 (HEAD)"), isOn: $useHead)
@@ -282,7 +291,7 @@ struct SvnUpdateToRevisionWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-uprev-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-uprev-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Update", "更新")) {
@@ -295,13 +304,16 @@ struct SvnUpdateToRevisionWindowView: View {
                         force: force,
                         accept: accept
                     )
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-uprev-\(repoPath)")
+                    let ctx = context
+                    let session = remoteSession
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-uprev-\(ctx.windowKeyScope)")
                     AppContainer.shared.windowCoordinator.runTaskWithProgress(
-                        title: L("SVN Update", "SVN 更新"),
-                        repoPath: repoPath
+                        title: L("SVN Update", "SVN 更新") + (session != nil ? " — \(ctx.displayRepoTitle)" : ""),
+                        repoPath: repoPath,
+                        remoteSession: session
                     ) { onLine in
-                        try await AppContainer.shared.runSvnInteractive(repoPath: repoPath) { env, auth in
-                            try await AppContainer.shared.svnProvider.update(
+                        try await AppContainer.shared.runSvnInteractive(repoPath: repoPath, remoteSession: session) { env, auth in
+                            try await ctx.svnProvider.update(
                                 repoPath: repoPath,
                                 options: opts,
                                 environment: env,
@@ -429,6 +441,12 @@ struct SvnExportWindowView: View {
 struct SvnCleanupWindowView: View {
     let repoPath: String
     let targetPaths: [String]
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var removeUnversioned = false
     @State private var removeIgnored = false
@@ -437,6 +455,9 @@ struct SvnCleanupWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             Form {
                 Section(header: Text(L("Cleanup Actions", "清理选项"))) {
                     Text(L("Clean up working copy status and release stale write locks.", "清理工作副本状态并解除残留的写锁。"))
@@ -454,7 +475,7 @@ struct SvnCleanupWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-cleanup-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-cleanup-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Clean up", "执行清理")) {
@@ -465,12 +486,15 @@ struct SvnCleanupWindowView: View {
                         vacuumPristines: vacuumPristines,
                         includeExternals: includeExternals
                     )
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-cleanup-\(repoPath)")
+                    let ctx = context
+                    let session = remoteSession
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-cleanup-\(ctx.windowKeyScope)")
                     AppContainer.shared.windowCoordinator.runTaskWithProgress(
-                        title: L("SVN Clean up", "SVN 清理"),
-                        repoPath: repoPath
+                        title: L("SVN Clean up", "SVN 清理") + (session != nil ? " — \(ctx.displayRepoTitle)" : ""),
+                        repoPath: repoPath,
+                        remoteSession: session
                     ) { onLine in
-                        try await AppContainer.shared.svnProvider.cleanup(
+                        try await ctx.svnProvider.cleanup(
                             repoPath: repoPath,
                             options: opts,
                             onOutputLine: { line, _ in onLine(line) }
@@ -490,6 +514,12 @@ struct SvnCleanupWindowView: View {
 struct SvnResolveConflictsWindowView: View {
     let repoPath: String
     let preselectedPaths: [String]
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var conflicts: [VcsStatusItem] = []
     @State private var selectedPath: String?
@@ -497,6 +527,9 @@ struct SvnResolveConflictsWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             HStack {
                 Text(L("Conflicted Files", "冲突文件列表"))
                     .font(.headline)
@@ -530,10 +563,12 @@ struct SvnResolveConflictsWindowView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Button(L("Open Merge Tool…", "打开合并工具…")) {
-                    openMergeTool()
+                if !context.isRemote {
+                    Button(L("Open Merge Tool…", "打开合并工具…")) {
+                        openMergeTool()
+                    }
+                    .disabled(selectedPath == nil)
                 }
-                .disabled(selectedPath == nil)
 
                 Spacer()
 
@@ -561,9 +596,10 @@ struct SvnResolveConflictsWindowView: View {
 
     private func refresh() {
         isLoading = true
+        let ctx = context
         Task {
             defer { isLoading = false }
-            if let res = try? await AppContainer.shared.svnProvider.status(
+            if let res = try? await ctx.svnProvider.status(
                 repoPath: repoPath,
                 options: VcsStatusOptions(includeIgnored: false, includeUntracked: false)
             ) {
@@ -579,10 +615,11 @@ struct SvnResolveConflictsWindowView: View {
     private func resolveSelected(_ accept: SvnConflictAccept) {
         let targets = selectedPath.map { [$0] } ?? conflicts.map(\.absolutePath)
         guard !targets.isEmpty else { return }
+        let ctx = context
         Task {
             do {
-                _ = try await AppContainer.shared.svnProvider.resolveConflict(repoPath: repoPath, paths: targets, accept: accept)
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                _ = try await ctx.svnProvider.resolveConflict(repoPath: repoPath, paths: targets, accept: accept)
+                ctx.triggerLocalRefreshIfNeeded()
                 refresh()
             } catch {
                 AlertHelper.showError(error)
@@ -644,6 +681,12 @@ struct SvnResolveConflictsWindowView: View {
 struct SvnRevertWindowView: View {
     let repoPath: String
     let preselectedPaths: [String]
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var items: [SvnDetailedStatusItem] = []
     @State private var selectedRelPaths: Set<String> = []
@@ -651,6 +694,9 @@ struct SvnRevertWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             HStack {
                 Toggle(L("Select / Deselect All", "全选 / 取消全选"), isOn: Binding(
                     get: { !items.isEmpty && selectedRelPaths.count == items.count },
@@ -694,7 +740,7 @@ struct SvnRevertWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-revert-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-revert-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Revert", "复原")) {
@@ -702,14 +748,17 @@ struct SvnRevertWindowView: View {
                     guard !chosen.isEmpty else { return }
                     guard AlertHelper.confirm(
                         title: L("Confirm SVN Revert", "确认 SVN 复原"),
-                        message: L("Discard local changes to selected items?", "确定放弃所选项目的本地更改吗？此操作无法撤销。")
+                        message: L("Discard local changes to selected items?", "确定放弃所选项目的更改吗？此操作无法撤销。")
                     ) else { return }
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-revert-\(repoPath)")
+                    let ctx = context
+                    let session = remoteSession
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-revert-\(ctx.windowKeyScope)")
                     AppContainer.shared.windowCoordinator.runTaskWithProgress(
-                        title: L("SVN Revert", "SVN 复原"),
-                        repoPath: repoPath
+                        title: L("SVN Revert", "SVN 复原") + (session != nil ? " — \(ctx.displayRepoTitle)" : ""),
+                        repoPath: repoPath,
+                        remoteSession: session
                     ) { onLine in
-                        try await AppContainer.shared.svnProvider.revert(
+                        try await ctx.svnProvider.revert(
                             repoPath: repoPath,
                             paths: chosen,
                             onOutputLine: { line, _ in onLine(line) }
@@ -726,9 +775,10 @@ struct SvnRevertWindowView: View {
 
     private func refresh() {
         isLoading = true
+        let ctx = context
         Task {
             defer { isLoading = false }
-            if let detailed = try? await AppContainer.shared.svnProvider.detailedStatus(
+            if let detailed = try? await ctx.svnProvider.detailedStatus(
                 repoPath: repoPath,
                 paths: preselectedPaths,
                 checkRemote: false,
@@ -827,6 +877,12 @@ struct SvnMoveRenameWindowView: View {
 struct SvnAddToIgnoreWindowView: View {
     let repoPath: String
     let targetPaths: [String]
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
+
+    private var context: GitWorkspaceContext {
+        GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+    }
 
     @State private var mode: Int = 0
     @State private var scope: Int = 0
@@ -834,6 +890,9 @@ struct SvnAddToIgnoreWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             Form {
                 Picker(L("Pattern:", "忽略模式："), selection: $mode) {
                     Text(L("Exact file / folder name", "仅当前文件/目录名")).tag(0)
@@ -847,7 +906,9 @@ struct SvnAddToIgnoreWindowView: View {
 
                 Picker(L("Ignore Target:", "写入位置："), selection: $scope) {
                     Text(L("Parent folder svn:ignore property", "父目录 svn:ignore 属性")).tag(0)
-                    Text(L("Global SVN ignores (~/.subversion/config)", "SVN 全局忽略配置 (~/.subversion/config)")).tag(1)
+                    if !context.isRemote {
+                        Text(L("Global SVN ignores (~/.subversion/config)", "SVN 全局忽略配置 (~/.subversion/config)")).tag(1)
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -856,7 +917,7 @@ struct SvnAddToIgnoreWindowView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-ignore-\(repoPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-ignore-\(context.windowKeyScope)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Add to Ignore List", "添加到忽略清单")) {
@@ -877,7 +938,7 @@ struct SvnAddToIgnoreWindowView: View {
     private func applyIgnore() {
         var patternsByDir: [String: [String]] = [:]
         for path in targetPaths {
-            let norm = PathUtils.normalize(path)
+            let norm = context.isRemote ? PathUtils.normalizeRemotePath(path) : PathUtils.normalize(path)
             let url = URL(fileURLWithPath: norm)
             let parent = url.deletingLastPathComponent().path
             let name = url.lastPathComponent
@@ -893,27 +954,28 @@ struct SvnAddToIgnoreWindowView: View {
             }
         }
 
-        AppContainer.shared.windowCoordinator.closeWindow(key: "svn-ignore-\(repoPath)")
+        let ctx = context
+        AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-ignore-\(ctx.windowKeyScope)")
         Task {
             do {
-                if scope == 1 {
-                    var existing = AppContainer.shared.svnProvider.readGlobalIgnores()
+                if scope == 1 && !ctx.isRemote {
+                    var existing = ctx.svnProvider.readGlobalIgnores()
                     for list in patternsByDir.values {
                         for p in list where !existing.contains(p) {
                             existing.append(p)
                         }
                     }
-                    try AppContainer.shared.svnProvider.writeGlobalIgnores(existing)
+                    try ctx.svnProvider.writeGlobalIgnores(existing)
                 } else {
                     for (dir, patterns) in patternsByDir {
-                        try await AppContainer.shared.svnProvider.appendIgnorePatterns(
+                        try await ctx.svnProvider.appendIgnorePatterns(
                             repoPath: repoPath,
                             directoryPath: dir,
                             patterns: patterns
                         )
                     }
                 }
-                AppContainer.shared.triggerRefresh(repoPath: repoPath)
+                ctx.triggerLocalRefreshIfNeeded()
             } catch {
                 AlertHelper.showError(error)
             }
@@ -927,12 +989,14 @@ struct SvnInfoWindowView: View {
     let repoPath: String?
     let targetPath: String
     var isRemoteURL: Bool = false
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
 
     @State private var info: SvnInfoResult?
     @State private var rawOutput: String = ""
 
     private var validRepoPath: String? {
-        guard let repoPath, !repoPath.isEmpty, !SvnURLHelper.isRemoteURL(repoPath) else { return nil }
+        guard let repoPath, !repoPath.isEmpty, (remoteSession != nil || !SvnURLHelper.isRemoteURL(repoPath)) else { return nil }
         return repoPath
     }
 
@@ -942,6 +1006,9 @@ struct SvnInfoWindowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             if let info {
                 Form {
                     LabeledContent(effectiveRemote ? L("Target URL:", "目标地址：") : L("Path:", "路径："), value: targetPath)
@@ -981,7 +1048,7 @@ struct SvnInfoWindowView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(info.url, forType: .string)
                     }
-                    if !effectiveRemote, let localRepo = validRepoPath {
+                    if !effectiveRemote && remoteSession == nil, let localRepo = validRepoPath {
                         Button(L("Relocate…", "重定位…")) {
                             AppContainer.shared.windowCoordinator.dispatch(
                                 action: .svnRelocate,
@@ -994,20 +1061,23 @@ struct SvnInfoWindowView: View {
                 }
                 Spacer()
                 Button(L("Close", "关闭")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "svn-info-\(targetPath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "svn-info-\(targetPath)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
             }
             .padding()
         }
         .onAppear {
+            let svn = remoteSession?.svnProvider ?? AppContainer.shared.svnProvider
+            let session = remoteSession
             Task {
                 do {
                     let res = try await AppContainer.shared.runSvnInteractive(
                         repoPath: validRepoPath,
-                        targetURL: effectiveRemote ? targetPath : nil
+                        targetURL: effectiveRemote ? targetPath : nil,
+                        remoteSession: session
                     ) { env, auth in
-                        try await AppContainer.shared.svnProvider.info(
+                        try await svn.info(
                             target: targetPath,
                             workingDirectory: effectiveRemote ? nil : validRepoPath,
                             environment: env,

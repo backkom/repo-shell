@@ -77,14 +77,14 @@ public final class StatusEngine: @unchecked Sendable {
 
     public func rebuildWatchersAndRefreshAll() {
         let cfg = storage.loadConfig()
-        let paths = cfg.repositories.map { $0.path }.sorted()
+        let paths = cfg.repositories.filter { !$0.isRemote }.map { $0.path }.sorted()
         restartFSEventStream(paths: paths)
         refreshAllRepositories()
     }
 
     public func refreshAllRepositories() {
         let cfg = storage.loadConfig()
-        for repo in cfg.repositories {
+        for repo in cfg.repositories where !repo.isRemote {
             scheduleRefresh(forRepo: repo.path, delay: 0.05)
         }
     }
@@ -103,8 +103,10 @@ public final class StatusEngine: @unchecked Sendable {
             }
         }
 
-        let matchedRepo = cfg.repositories.first(where: { PathUtils.normalize($0.path) == norm })
-            ?? cfg.matchingRepository(for: norm)
+        let matchedRepo = cfg.matchingRepository(for: norm)
+        if let matchedRepo, matchedRepo.isRemote {
+            return
+        }
         let vcsType: VcsType = matchedRepo?.vcsType
             ?? (FileManager.default.fileExists(atPath: URL(fileURLWithPath: norm).appendingPathComponent(".svn").path) ? .svn : .git)
 

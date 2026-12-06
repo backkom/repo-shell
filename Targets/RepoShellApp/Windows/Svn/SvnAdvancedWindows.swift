@@ -2406,6 +2406,8 @@ struct SvnImportWindowView: View {
 struct SvnBlameDialogView: View {
     let repoPath: String
     let filePath: String
+    var windowKey: String? = nil
+    var remoteSession: RemoteSession? = nil
 
     @State private var revision: String = "HEAD"
     @State private var ignoreWhitespace: Bool = false
@@ -2413,6 +2415,9 @@ struct SvnBlameDialogView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             Form {
                 Text(URL(fileURLWithPath: filePath).lastPathComponent)
                     .font(.headline)
@@ -2427,21 +2432,22 @@ struct SvnBlameDialogView: View {
             HStack {
                 Spacer()
                 Button(L("Cancel", "取消")) {
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "blame-dlg-\(filePath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "blame-dlg-\(filePath)")
                 }
                 .keyboardShortcut(.escape, modifiers: [])
                 Button(L("Blame", "追溯")) {
                     let rev = revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "HEAD" : revision
                     let iw = ignoreWhitespace
                     let hide = hideAuthorAndDate
-                    AppContainer.shared.windowCoordinator.closeWindow(key: "blame-dlg-\(filePath)")
+                    AppContainer.shared.windowCoordinator.closeWindow(key: windowKey ?? "blame-dlg-\(filePath)")
                     AppContainer.shared.windowCoordinator.openBlameResult(
                         repoPath: repoPath,
                         filePath: filePath,
                         revision: rev,
                         ignoreWhitespace: iw,
                         hideAuthorAndDate: hide,
-                        vcsType: .svn
+                        vcsType: .svn,
+                        remoteSession: remoteSession
                     )
                 }
                 .buttonStyle(.borderedProminent)
@@ -2458,6 +2464,7 @@ struct SvnCompareRevisionsWindowView: View {
     var initialRev2: String = "HEAD"
     var initialURL1: String? = nil
     var initialURL2: String? = nil
+    var remoteSession: RemoteSession? = nil
 
     @State private var url1: String
     @State private var url2: String
@@ -2473,23 +2480,29 @@ struct SvnCompareRevisionsWindowView: View {
         initialRev1: String = "1",
         initialRev2: String = "HEAD",
         url1: String? = nil,
-        url2: String? = nil
+        url2: String? = nil,
+        remoteSession: RemoteSession? = nil
     ) {
         self.repoPath = repoPath
         self.initialRev1 = initialRev1
         self.initialRev2 = initialRev2
         self.initialURL1 = url1
         self.initialURL2 = url2
+        self.remoteSession = remoteSession
         _url1 = State(initialValue: url1 ?? "")
         _url2 = State(initialValue: url2 ?? url1 ?? "")
         _rev1 = State(initialValue: initialRev1)
         _rev2 = State(initialValue: initialRev2)
     }
 
+    private var activeSvnProvider: SvnProvider {
+        remoteSession?.svnProvider ?? AppContainer.shared.svnProvider
+    }
+
     private var validRepoPath: String? {
         guard let repoPath else { return nil }
         let trimmed = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !SvnURLHelper.isRemoteURL(trimmed) else { return nil }
+        guard !trimmed.isEmpty, (remoteSession != nil || !SvnURLHelper.isRemoteURL(trimmed)) else { return nil }
         return trimmed
     }
 
@@ -2500,6 +2513,9 @@ struct SvnCompareRevisionsWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let remoteSession {
+                RemoteSessionBanner(session: remoteSession)
+            }
             VStack(spacing: 8) {
                 if initialURL1 != nil || isRemoteURLCompare {
                     HStack(spacing: 8) {
@@ -2584,15 +2600,19 @@ struct SvnCompareRevisionsWindowView: View {
         let r1 = rev1.trimmingCharacters(in: .whitespacesAndNewlines)
         let r2 = rev2.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let svn = activeSvnProvider
+        let session = remoteSession
+
         Task {
             defer { isLoading = false }
             do {
                 if remoteCompare {
                     let (summary, info1) = try await AppContainer.shared.runSvnInteractive(
                         repoPath: validRepoPath,
-                        targetURL: u1
+                        targetURL: u1,
+                        remoteSession: session
                     ) { env, auth in
-                        async let diffTask = AppContainer.shared.svnProvider.diffSummarizeURLs(
+                        async let diffTask = svn.diffSummarizeURLs(
                             url1: u1,
                             rev1: r1,
                             url2: u2,
@@ -2600,7 +2620,7 @@ struct SvnCompareRevisionsWindowView: View {
                             environment: env,
                             auth: auth
                         )
-                        async let infoTask = try? await AppContainer.shared.svnProvider.info(
+                        async let infoTask = try? await svn.info(
                             target: u1,
                             revision: r1,
                             environment: env,
@@ -2611,8 +2631,11 @@ struct SvnCompareRevisionsWindowView: View {
                     self.isUrl1File = (info1?.nodeKind == "file")
                     self.changedPaths = summary.map { VcsChangedPath(action: $0.action, path: $0.path) }
                 } else if let localRepo = validRepoPath {
-                    let res = try await AppContainer.shared.runSvnInteractive(repoPath: localRepo) { env, auth in
-                        try await AppContainer.shared.svnProvider.diffRevisions(
+                    let res = try await AppContainer.shared.runSvnInteractive(
+                        repoPath: localRepo,
+                        remoteSession: session
+                    ) { env, auth in
+                        try await svn.diffRevisions(
                             target: ".",
                             repoPath: localRepo,
                             rev1: r1,
@@ -2641,16 +2664,19 @@ struct SvnCompareRevisionsWindowView: View {
                 leftURL: leftURL,
                 leftRev: rev1,
                 rightURL: rightURL,
-                rightRev: rev2
+                rightRev: rev2,
+                remoteSession: remoteSession
             )
         } else if let localRepo = validRepoPath {
-            let abs = PathUtils.normalize("\(localRepo)/\(ch.path)")
+            let raw = "\(localRepo)/\(ch.path)"
+            let abs = remoteSession != nil ? PathUtils.normalizeRemotePath(raw) : PathUtils.normalize(raw)
             AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(
                 repoPath: localRepo,
                 filePath: abs,
                 leftRev: rev1,
                 rightRev: rev2,
-                vcsType: .svn
+                vcsType: .svn,
+                remoteSession: remoteSession
             )
         }
     }

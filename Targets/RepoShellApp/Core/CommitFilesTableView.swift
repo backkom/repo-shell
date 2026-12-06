@@ -57,18 +57,20 @@ enum CommitFileDeletionHelper {
         rows: [CommitFileRow],
         repoPath: String,
         vcsType: VcsType,
+        remoteSession: RemoteSession? = nil,
         onCompleted: @escaping @MainActor () async -> Void
     ) {
         let targets = rows.map {
             DeletableFileTarget(relativePath: $0.relativePath, absolutePath: $0.absolutePath, status: $0.status)
         }
-        confirmAndDelete(targets: targets, repoPath: repoPath, vcsType: vcsType, onCompleted: onCompleted)
+        confirmAndDelete(targets: targets, repoPath: repoPath, vcsType: vcsType, remoteSession: remoteSession, onCompleted: onCompleted)
     }
 
     static func confirmAndDelete(
         targets: [DeletableFileTarget],
         repoPath: String,
         vcsType: VcsType,
+        remoteSession: RemoteSession? = nil,
         onCompleted: @escaping @MainActor () async -> Void
     ) {
         guard !targets.isEmpty else { return }
@@ -76,13 +78,14 @@ enum CommitFileDeletionHelper {
         let localOnly = targets.filter(\.isLocalOnly)
         let tracked = targets.filter { !$0.isLocalOnly }
         let useTrash = AppContainer.shared.repositoryManager.currentConfigSnapshot().preferences.enableTrashOnDelete
+        let isRemote = remoteSession != nil
 
         let title: String
         let message: String
         let confirmTitle: String
 
         if tracked.isEmpty {
-            if useTrash {
+            if useTrash && !isRemote {
                 title = L("Move to Trash", "移到废纸篓")
                 confirmTitle = L("Move to Trash", "移到废纸篓")
                 message = localOnly.count == 1
@@ -130,20 +133,23 @@ enum CommitFileDeletionHelper {
 
         let trackedPaths = tracked.map(\.absolutePath)
         let localOnlyPaths = localOnly.map(\.absolutePath)
+        let ctx = GitWorkspaceContext(repoPath: repoPath, remoteSession: remoteSession)
+        remoteSession?.beginOperation()
 
         Task {
+            defer { remoteSession?.endOperation() }
             do {
                 if !trackedPaths.isEmpty {
                     switch vcsType {
                     case .svn:
-                        _ = try await AppContainer.shared.svnProvider.remove(
+                        _ = try await ctx.svnProvider.remove(
                             repoPath: repoPath,
                             paths: trackedPaths,
                             keepLocal: false,
                             force: true
                         )
                     case .git:
-                        _ = try await AppContainer.shared.gitProvider.remove(
+                        _ = try await ctx.gitProvider.remove(
                             repoPath: repoPath,
                             paths: trackedPaths,
                             keepLocal: false
@@ -151,7 +157,24 @@ enum CommitFileDeletionHelper {
                     }
                 }
                 if !localOnlyPaths.isEmpty {
-                    try deleteLocalItems(paths: localOnlyPaths, insideRepo: repoPath, useTrash: useTrash)
+                    if ctx.isRemote {
+                        switch vcsType {
+                        case .svn:
+                            try await ctx.svnProvider.deleteWorkingFiles(
+                                paths: localOnlyPaths,
+                                insideRepo: repoPath,
+                                useTrash: useTrash
+                            )
+                        case .git:
+                            try await ctx.gitProvider.deleteWorkingFiles(
+                                paths: localOnlyPaths,
+                                insideRepo: repoPath,
+                                useTrash: useTrash
+                            )
+                        }
+                    } else {
+                        try deleteLocalItems(paths: localOnlyPaths, insideRepo: repoPath, useTrash: useTrash)
+                    }
                 }
             } catch {
                 AlertHelper.showError(error)
@@ -336,6 +359,7 @@ struct CommitFilesTableView: NSViewRepresentable {
     let changelists: [Changelist]
     var showsCheckboxes: Bool = true
     var showsStagedAndSizeColumns: Bool = false
+    var isRemote: Bool = false
     let onDoubleClick: (CommitFileRow) -> Void
     let onContextAction: (CommitFileContextAction) -> Void
 
@@ -848,7 +872,9 @@ struct CommitFilesTableView: NSViewRepresentable {
             if targets.count == 1, targets.first?.status != .untracked {
                 addItem(L("Open", "打开"), action: #selector(ctxOpenFile), to: menu)
             }
-            addItem(L("Reveal in Finder", "在访达中显示"), action: #selector(ctxReveal), to: menu)
+            if !parent.isRemote {
+                addItem(L("Reveal in Finder", "在访达中显示"), action: #selector(ctxReveal), to: menu)
+            }
             addItem(L("Copy Path", "拷贝相对路径"), action: #selector(ctxCopyPath), to: menu)
         }
 
