@@ -86,6 +86,7 @@ public enum SSHWorkspaceScanner {
 
         let script = """
         \(SSHCommandRunner.remotePathPrefix)
+        if [ -n "${ZSH_VERSION:-}" ]; then setopt nonomatch 2>/dev/null || true; fi
         RAW_ROOT=\(qRoot)
         case "$RAW_ROOT" in
           "~") TARGET="$HOME" ;;
