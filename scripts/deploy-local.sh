@@ -14,6 +14,7 @@ UNIVERSAL=0
 OPEN_AFTER_DEPLOY=0
 TEAM_ID=""
 SIGN_IDENTITY=""
+DMG_DEST=""
 
 usage() {
   cat <<'EOF'
@@ -30,6 +31,7 @@ Options:
   --team <id>                    Use Automatic signing with the specified Team ID
   --identity <name>              Use Manual signing with the specified identity (default: ad-hoc "-")
   --open                         Launch RepoShell.app after deployment
+  --dmg <path>                   Package a .dmg after deployment and write it to <path>
   -h, --help                     Show this help message
 
 Examples:
@@ -77,6 +79,11 @@ while [[ $# -gt 0 ]]; do
     --open)
       OPEN_AFTER_DEPLOY=1
       shift
+      ;;
+    --dmg)
+      [[ $# -ge 2 ]] || { echo "Error: --dmg requires a value" >&2; exit 1; }
+      DMG_DEST="$2"
+      shift 2
       ;;
     *)
       echo "Error: Unknown option '$1'" >&2
@@ -208,6 +215,28 @@ APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${DES
 APP_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${DEST_APP}/Contents/Info.plist" 2>/dev/null || echo "unknown")"
 
 echo "Deployed RepoShell ${APP_VER} (${APP_BUILD}) to ${DEST_APP}"
+
+if [[ -n "${DMG_DEST}" ]]; then
+  DMG_DEST="${DMG_DEST/#\~/$HOME}"
+  DMG_DEST_DIR="$(dirname "${DMG_DEST}")"
+  mkdir -p "${DMG_DEST_DIR}"
+  DMG_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/RepoShell.dmg.XXXXXX")"
+  DMG_STAGE="${DMG_WORK_DIR}/stage"
+  DMG_TEMP="${DMG_WORK_DIR}/RepoShell.dmg"
+  mkdir -p "${DMG_STAGE}"
+  ditto "${DEST_APP}" "${DMG_STAGE}/RepoShell.app"
+  ln -s /Applications "${DMG_STAGE}/Applications"
+  echo "Building DMG (RepoShell ${APP_VER})..."
+  hdiutil create \
+    -volname "RepoShell ${APP_VER}" \
+    -srcfolder "${DMG_STAGE}" \
+    -ov \
+    -format UDZO \
+    "${DMG_TEMP}"
+  cp -f "${DMG_TEMP}" "${DMG_DEST}"
+  rm -rf "${DMG_WORK_DIR}"
+  echo "Copied DMG to ${DMG_DEST}"
+fi
 
 if [[ ${OPEN_AFTER_DEPLOY} -eq 1 ]]; then
   echo "Launching ${DEST_APP}..."
