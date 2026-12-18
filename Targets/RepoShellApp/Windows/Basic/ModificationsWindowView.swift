@@ -175,21 +175,7 @@ struct ModificationsWindowView: View {
                     showsStagedAndSizeColumns: true,
                     isRemote: context.isRemote,
                     onDoubleClick: { row in
-                        if row.status == .untracked {
-                            AppContainer.shared.windowCoordinator.openWorkingFile(
-                                repoPath: repoPath,
-                                filePath: row.absolutePath,
-                                remoteSession: remoteSession
-                            )
-                        } else {
-                            AppContainer.shared.windowCoordinator.openDiffWithRevision(
-                                repoPath: repoPath,
-                                filePath: row.absolutePath,
-                                revision: "HEAD",
-                                rightTitle: L("Working Tree", "工作区"),
-                                remoteSession: remoteSession
-                            )
-                        }
+                        handleContextAction(.diff(row))
                     },
                     onContextAction: handleContextAction
                 )
@@ -241,9 +227,9 @@ struct ModificationsWindowView: View {
         switch action {
         case .diff(let row):
             if row.status == .untracked {
-                AppContainer.shared.windowCoordinator.openWorkingFile(
-                    repoPath: repoPath,
+                AppContainer.shared.windowCoordinator.openUntrackedFileDiff(
                     filePath: row.absolutePath,
+                    rightTitle: L("Working Tree", "工作区"),
                     remoteSession: remoteSession
                 )
             } else {

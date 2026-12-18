@@ -1498,6 +1498,37 @@ final class WindowCoordinator {
         }
     }
 
+    func openUntrackedFileDiff(filePath: String, rightTitle: String, remoteSession: RemoteSession? = nil) {
+        remoteSession?.beginOperation()
+        Task {
+            defer { remoteSession?.endOperation() }
+            do {
+                let rightPath: String
+                let workingTitle: String
+                if let remoteSession {
+                    rightPath = try await writeRemoteWorkingFileToTemp(path: filePath, session: remoteSession).path
+                    workingTitle = "\(rightTitle) [\(remoteSession.displayHostLabel)]"
+                } else {
+                    rightPath = filePath
+                    workingTitle = rightTitle
+                }
+
+                let name = URL(fileURLWithPath: filePath).lastPathComponent
+                let emptyFile = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("\(name)_empty_\(UUID().uuidString)")
+                try Data().write(to: emptyFile, options: .atomic)
+                launchDiffFiles(
+                    leftPath: emptyFile.path,
+                    rightPath: rightPath,
+                    leftTitle: L("Empty", "空白"),
+                    rightTitle: workingTitle
+                )
+            } catch {
+                AlertHelper.showError(error)
+            }
+        }
+    }
+
     func openWorkingFile(repoPath: String, filePath: String, remoteSession: RemoteSession? = nil) {
         guard let remoteSession else {
             NSWorkspace.shared.open(URL(fileURLWithPath: filePath))

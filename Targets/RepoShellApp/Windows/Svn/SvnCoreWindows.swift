@@ -204,7 +204,7 @@ struct SvnCommitWindowView: View {
                                 changelists: changelists,
                                 isRemote: context.isRemote,
                                 onDoubleClick: { row in
-                                    openDiffOrFile(for: row)
+                                    openFileDiff(for: row)
                                 },
                                 onContextAction: handleContextAction
                             )
@@ -368,9 +368,13 @@ struct SvnCommitWindowView: View {
         }
     }
 
-    private func openDiffOrFile(for row: CommitFileRow) {
+    private func openFileDiff(for row: CommitFileRow) {
         if row.status == .untracked {
-            AppContainer.shared.windowCoordinator.openWorkingFile(repoPath: repoPath, filePath: row.absolutePath, remoteSession: remoteSession)
+            AppContainer.shared.windowCoordinator.openUntrackedFileDiff(
+                filePath: row.absolutePath,
+                rightTitle: L("Working Copy", "工作副本"),
+                remoteSession: remoteSession
+            )
         } else {
             AppContainer.shared.windowCoordinator.openDiffWithRevision(
                 repoPath: repoPath,
@@ -386,7 +390,7 @@ struct SvnCommitWindowView: View {
     private func handleContextAction(_ action: CommitFileContextAction) {
         switch action {
         case .diff(let row):
-            openDiffOrFile(for: row)
+            openFileDiff(for: row)
         case .diffPrevious(let row):
             AppContainer.shared.windowCoordinator.openDiffPreviousVersion(repoPath: repoPath, filePath: row.absolutePath, remoteSession: remoteSession)
         case .showLog(let row):
