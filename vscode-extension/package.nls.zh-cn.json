@@ -1,0 +1,5 @@
+{
+  "command.update": "RepoShell 更新…",
+  "command.commit": "RepoShell 提交…",
+  "command.log": "RepoShell 显示日志"
+}

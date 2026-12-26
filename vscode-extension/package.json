@@ -1,0 +1,34 @@
+{
+  "name": "reposhell",
+  "displayName": "RepoShell",
+  "description": "Open RepoShell's Git and SVN update, commit, and log windows from the VS Code Explorer.",
+  "version": "0.1.1",
+  "publisher": "backkom",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/backkom/repo-shell.git",
+    "directory": "vscode-extension"
+  },
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": ["SCM Providers"],
+  "extensionKind": ["ui"],
+  "main": "./extension.js",
+  "files": ["extension.js", "package.nls.json", "package.nls.zh-cn.json", "LICENSE"],
+  "contributes": {
+    "commands": [
+      { "command": "reposhell.update", "title": "%command.update%", "enablement": "isMac" },
+      { "command": "reposhell.commit", "title": "%command.commit%", "enablement": "isMac" },
+      { "command": "reposhell.log", "title": "%command.log%", "enablement": "isMac" }
+    ],
+    "menus": {
+      "explorer/context": [
+        { "command": "reposhell.update", "when": "isMac && resourceScheme == file", "group": "2_reposhell@1" },
+        { "command": "reposhell.commit", "when": "isMac && resourceScheme == file", "group": "2_reposhell@2" },
+        { "command": "reposhell.log", "when": "isMac && resourceScheme == file", "group": "2_reposhell@3" }
+      ]
+    }
+  }
+}

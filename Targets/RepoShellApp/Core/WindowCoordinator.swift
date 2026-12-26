@@ -93,6 +93,11 @@ final class WindowCoordinator {
             return
         }
 
+        if url.host == "vscode" {
+            handleVSCodeRequest(queryItems)
+            return
+        }
+
         if url.host == "quickaction",
            let actRaw = queryItems.first(where: { $0.name == "action" })?.value,
            let action = MenuAction(rawValue: actRaw) {
@@ -110,12 +115,88 @@ final class WindowCoordinator {
         }
     }
 
+    private func handleVSCodeRequest(_ queryItems: [URLQueryItem]) {
+        let actions = queryItems.filter { $0.name == "action" }
+        guard actions.count == 1 else { return }
+        let action: MenuAction
+        switch actions[0].value {
+        case "update": action = .gitPull
+        case "commit": action = .gitCommit
+        case "log": action = .showLog
+        default: return
+        }
+
+        let pathItems = queryItems.filter { $0.name == "path" }
+        let paths = pathItems.compactMap(\.value)
+        guard !paths.isEmpty, paths.count == pathItems.count,
+              paths.allSatisfy({ $0.hasPrefix("/") && !$0.utf8.contains(0) }) else { return }
+
+        Task {
+            let container = AppContainer.shared
+            let config = container.repositoryManager.currentConfigSnapshot()
+            let fileManager = FileManager.default
+            var repo: String?
+            var vcsType: VcsType?
+            var targets: [String] = []
+            for path in paths {
+                let url = URL(fileURLWithPath: PathUtils.normalize(path))
+                var isDirectory: ObjCBool = false
+                guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+                    AlertHelper.showInfo(L("File or Folder Not Found", "找不到文件或文件夹"), message: url.path)
+                    return
+                }
+                let directory = (isDirectory.boolValue ? url : url.deletingLastPathComponent()).resolvingSymlinksInPath()
+                let target = isDirectory.boolValue ? directory.path : directory.appendingPathComponent(url.lastPathComponent).path
+                if targets.contains(target) { continue }
+
+                async let gitRoot = container.gitProvider.detectRepositoryRoot(for: directory.path)
+                async let svnRoot = container.svnProvider.detectRepositoryRoot(for: directory.path)
+                let roots: [(path: String?, type: VcsType)] = [(await gitRoot, .git), (await svnRoot, .svn)]
+                let configured = config.matchingRepository(for: target)
+                let match = roots.compactMap { candidate -> (path: String, type: VcsType)? in
+                    guard let root = candidate.path, PathUtils.isPath(target, insideOrEqualTo: root) else { return nil }
+                    return (root, candidate.type)
+                }.max { lhs, rhs in
+                    if lhs.path != rhs.path { return lhs.path.count < rhs.path.count }
+                    let preferredType = configured?.path == lhs.path ? configured?.vcsType : .git
+                    return lhs.type != preferredType && rhs.type == preferredType
+                }
+                guard let match else {
+                    AlertHelper.showInfo(L("No Git or SVN Working Copy Found", "找不到 Git 或 SVN 工作副本"), message: target)
+                    return
+                }
+                guard repo == nil || (repo == match.path && vcsType == match.type) else {
+                    AlertHelper.showInfo(
+                        L("Select Items from One Working Copy", "请选择同一个工作副本中的项目"),
+                        message: L("Run the command separately for each working copy.", "请在各工作副本中分别运行该命令。")
+                    )
+                    return
+                }
+                repo = match.path
+                vcsType = match.type
+                targets.append(target)
+            }
+
+            guard let repo, let vcsType else { return }
+            if action == .gitPull && vcsType == .svn {
+                NSApp.activate(ignoringOtherApps: true)
+                guard AlertHelper.confirm(
+                    title: L("SVN Update", "SVN 更新"),
+                    message: targets.joined(separator: "\n"),
+                    confirmTitle: L("Update", "更新")
+                ) else { return }
+            }
+            dispatch(action: action, repoPath: repo, targetDir: repo, selectedPaths: targets, localVcsType: vcsType)
+        }
+    }
+
     func dispatch(
         action: MenuAction,
         repoPath: String?,
         targetDir: String,
         selectedPaths: [String],
-        remoteSession: RemoteSession? = nil
+        remoteSession: RemoteSession? = nil,
+        localVcsType: VcsType? = nil
     ) {
         let container = AppContainer.shared
         let resolveTargetRepo: () -> String? = {
@@ -125,7 +206,7 @@ final class WindowCoordinator {
             return self.resolveRepo(repoPath, targetDir: targetDir, selectedPaths: selectedPaths)
         }
         let resolvedVcsType: (String) -> VcsType = { repo in
-            remoteSession?.vcsType ?? self.vcsType(for: repo)
+            remoteSession?.vcsType ?? localVcsType ?? self.vcsType(for: repo)
         }
 
         switch action {
@@ -1373,12 +1454,13 @@ final class WindowCoordinator {
     func openDiffBetweenRevisions(
         repoPath: String,
         filePath: String,
-        leftRev: String,
+        leftRev: String?,
         rightRev: String,
         vcsType: VcsType? = nil,
-        remoteSession: RemoteSession? = nil
+        remoteSession: RemoteSession? = nil,
+        gitChange: VcsChangedPath? = nil
     ) {
-        if SvnURLHelper.isRemoteURL(filePath) {
+        if let leftRev, SvnURLHelper.isRemoteURL(filePath) {
             openDiffBetweenURLs(repoPath: repoPath, leftURL: filePath, leftRev: leftRev, rightURL: filePath, rightRev: rightRev, remoteSession: remoteSession)
             return
         }
@@ -1390,12 +1472,14 @@ final class WindowCoordinator {
             let ext = URL(fileURLWithPath: filePath).pathExtension
             let name = URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
             let suffix = ext.isEmpty ? "" : ".\(ext)"
+            let leftTitle = leftRev ?? L("Before First Commit", "首次提交前")
             let tempLeft = FileManager.default.temporaryDirectory
-                .appendingPathComponent("\(name)_\(leftRev.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
+                .appendingPathComponent("\(name)_\(leftRev.map { String($0.prefix(7)) } ?? "empty")_\(UUID().uuidString.prefix(6))\(suffix)")
             let tempRight = FileManager.default.temporaryDirectory
                 .appendingPathComponent("\(name)_\(rightRev.prefix(7))_\(UUID().uuidString.prefix(6))\(suffix)")
             do {
                 if isSvn {
+                    guard let leftRev else { return }
                     let validRepo = (repoPath.isEmpty || (remoteSession == nil && SvnURLHelper.isRemoteURL(repoPath))) ? nil : repoPath
                     try await AppContainer.shared.runSvnInteractive(
                         repoPath: validRepo,
@@ -1420,11 +1504,22 @@ final class WindowCoordinator {
                         )
                     }
                 } else {
-                    try await ctx.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: leftRev, to: tempLeft.path)
-                    try await ctx.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: rightRev, to: tempRight.path)
+                    if let leftRev, gitChange?.action != "A" {
+                        let leftPath = gitChange?.copyFromPath ?? filePath
+                        try await ctx.gitProvider.extractFile(repoPath: repoPath, path: leftPath, revision: leftRev, to: tempLeft.path)
+                    } else {
+                        try Data().write(to: tempLeft, options: .atomic)
+                    }
+                    if gitChange?.action == "D" {
+                        try Data().write(to: tempRight, options: .atomic)
+                    } else {
+                        try await ctx.gitProvider.extractFile(repoPath: repoPath, path: filePath, revision: rightRev, to: tempRight.path)
+                    }
                 }
-                launchDiffFiles(leftPath: tempLeft.path, rightPath: tempRight.path, leftTitle: leftRev, rightTitle: rightRev)
+                launchDiffFiles(leftPath: tempLeft.path, rightPath: tempRight.path, leftTitle: leftTitle, rightTitle: rightRev)
             } catch {
+                try? FileManager.default.removeItem(at: tempLeft)
+                try? FileManager.default.removeItem(at: tempRight)
                 AlertHelper.showError(error)
             }
         }

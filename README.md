@@ -56,6 +56,10 @@ xattr -cr /Applications/RepoShell.app
 
 首次运行后，前往 **系统设置 → 扩展 → 添加的扩展 / 访达扩展**（macOS 新版路径为 **系统设置 → 通用 → 登录项与扩展 → 访达扩展**），勾选启用 **RepoShellFinderSync**，并在 RepoShell 主窗口添加工作副本或工作区父目录即可看到状态角标与右键菜单。
 
+### 安装 VS Code 扩展
+
+在 VS Code 的资源管理器中右键单击本地文件或文件夹，直接选择 **RepoShell 更新…**、**RepoShell 提交…** 或 **RepoShell 显示日志**。RepoShell 会根据所选路径识别 Git 或 SVN 工作副本。参见 [VS Code 扩展安装和打包说明](vscode-extension/README.md)。
+
 ---
 
 ## 目录结构

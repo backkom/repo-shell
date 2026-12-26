@@ -393,8 +393,9 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
             } else if topMostSvnDir != nil {
                 break
             }
+            if scan.path == "/" { break }
             let parent = scan.deletingLastPathComponent()
-            if parent.path == scan.path { break }
+            if parent.path.isEmpty || parent.path == scan.path { break }
             scan = parent
         }
 

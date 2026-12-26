@@ -389,23 +389,15 @@ struct LogWindowView: View {
 
     private func diffChangedPath(_ changed: VcsChangedPath, commit: VcsCommit) {
         let abs = PathUtils.normalize("\(repoPath)/\(changed.path)")
-        if let parent = commit.parents.first {
-            AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(
-                repoPath: repoPath,
-                filePath: abs,
-                leftRev: parent,
-                rightRev: commit.hash,
-                remoteSession: remoteSession
-            )
-        } else {
-            AppContainer.shared.windowCoordinator.openDiffWithRevision(
-                repoPath: repoPath,
-                filePath: abs,
-                revision: commit.hash,
-                rightTitle: commit.shortHash,
-                remoteSession: remoteSession
-            )
-        }
+        AppContainer.shared.windowCoordinator.openDiffBetweenRevisions(
+            repoPath: repoPath,
+            filePath: abs,
+            leftRev: commit.parents.first,
+            rightRev: commit.hash,
+            vcsType: .git,
+            remoteSession: remoteSession,
+            gitChange: changed
+        )
     }
 
     private func saveFileAtCommit(path: String, commitHash: String) {

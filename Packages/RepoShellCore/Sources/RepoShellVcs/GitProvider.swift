@@ -177,7 +177,8 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
     // MARK: - Status
 
     public func status(repoPath: String, options: VcsStatusOptions = VcsStatusOptions()) async throws -> VcsStatusResult {
-        var args = ["status", "--porcelain=v2", "-z", "--branch"]
+        // Status polling must not compete with staging or committing for the index lock.
+        var args = ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--branch"]
         args.append(options.includeUntracked ? "-uall" : "-uno")
         args.append(options.includeIgnored ? "--ignored=matching" : "--ignored=no")
 
@@ -186,7 +187,11 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
 
         var lineStats: [String: (Int, Int)] = [:]
         if options.includeLineStats {
-            let unstagedDiff = try? await runGit(repoPath: repoPath, arguments: ["diff", "--numstat", "-z"], checkExitCode: false)
+            let unstagedDiff = try? await runGit(
+                repoPath: repoPath,
+                arguments: ["-c", "diff.autoRefreshIndex=false", "diff", "--numstat", "-z"],
+                checkExitCode: false
+            )
             let stagedDiff = try? await runGit(repoPath: repoPath, arguments: ["diff", "--cached", "--numstat", "-z"], checkExitCode: false)
             if let d = unstagedDiff?.stdoutData {
                 for (k, v) in GitParsers.parseNumstatZ(d) {

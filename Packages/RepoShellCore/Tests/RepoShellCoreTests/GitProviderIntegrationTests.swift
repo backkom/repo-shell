@@ -27,6 +27,33 @@ final class GitProviderIntegrationTests: XCTestCase {
         _ = try await provider.runGit(repoPath: repoPath, arguments: ["config", "user.email", "tester@reposhell.local"])
     }
 
+    func testStatusDoesNotRewriteIndexWhenFileTimestampChanges() async throws {
+        let repoPath = tempRoot.path
+        _ = try await provider.initRepository(at: repoPath, bare: false)
+        try await configureUser(at: repoPath)
+        let file = tempRoot.appendingPathComponent("tracked.txt")
+        try "unchanged\n".write(to: file, atomically: true, encoding: .utf8)
+        _ = try await provider.commit(
+            repoPath: repoPath,
+            options: VcsCommitOptions(message: "Initial commit", paths: [file.path])
+        )
+
+        let index = tempRoot.appendingPathComponent(".git/index")
+        let originalIndex = try Data(contentsOf: index)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -60)],
+            ofItemAtPath: file.path
+        )
+
+        let status = try await provider.status(
+            repoPath: repoPath,
+            options: VcsStatusOptions(includeLineStats: true)
+        )
+
+        XCTAssertTrue(status.items.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: index), originalIndex)
+    }
+
     func testFullBasicAndAdvancedGitWorkflow() async throws {
         let remoteURL = tempRoot.appendingPathComponent("remote.git", isDirectory: true)
         let repoA = tempRoot.appendingPathComponent("repoA", isDirectory: true)
