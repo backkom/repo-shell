@@ -833,7 +833,25 @@ public struct AppUpdateState: Codable, Equatable, Sendable {
     public var downloadURL: String?
     public var assetName: String?
     public var assetSize: Int64?
+    public var pubDate: String?
+    public var signature: String?
+    public var isSameVersionRebuild: Bool
     public var checkedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case latestVersion
+        case tagName
+        case releaseName
+        case releaseNotes
+        case htmlURL
+        case downloadURL
+        case assetName
+        case assetSize
+        case pubDate
+        case signature
+        case isSameVersionRebuild
+        case checkedAt
+    }
 
     public init(
         latestVersion: String,
@@ -844,6 +862,9 @@ public struct AppUpdateState: Codable, Equatable, Sendable {
         downloadURL: String? = nil,
         assetName: String? = nil,
         assetSize: Int64? = nil,
+        pubDate: String? = nil,
+        signature: String? = nil,
+        isSameVersionRebuild: Bool = false,
         checkedAt: Date = Date()
     ) {
         self.latestVersion = latestVersion
@@ -854,10 +875,57 @@ public struct AppUpdateState: Codable, Equatable, Sendable {
         self.downloadURL = downloadURL
         self.assetName = assetName
         self.assetSize = assetSize
+        self.pubDate = pubDate
+        self.signature = signature
+        self.isSameVersionRebuild = isSameVersionRebuild
         self.checkedAt = checkedAt
     }
 
-    public func isNewer(than currentVersion: String) -> Bool {
-        SemanticVersion.isUpdateAvailable(latest: latestVersion, current: currentVersion)
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.latestVersion = try c.decode(String.self, forKey: .latestVersion)
+        self.tagName = try c.decodeIfPresent(String.self, forKey: .tagName) ?? self.latestVersion
+        self.releaseName = try c.decodeIfPresent(String.self, forKey: .releaseName) ?? ""
+        self.releaseNotes = try c.decodeIfPresent(String.self, forKey: .releaseNotes) ?? ""
+        self.htmlURL = try c.decodeIfPresent(String.self, forKey: .htmlURL) ?? ""
+        self.downloadURL = try c.decodeIfPresent(String.self, forKey: .downloadURL)
+        self.assetName = try c.decodeIfPresent(String.self, forKey: .assetName)
+        self.assetSize = try c.decodeIfPresent(Int64.self, forKey: .assetSize)
+        self.pubDate = try c.decodeIfPresent(String.self, forKey: .pubDate)
+        self.signature = try c.decodeIfPresent(String.self, forKey: .signature)
+        self.isSameVersionRebuild = try c.decodeIfPresent(Bool.self, forKey: .isSameVersionRebuild) ?? false
+        self.checkedAt = try c.decodeIfPresent(Date.self, forKey: .checkedAt) ?? Date()
+    }
+
+    public var pubDateTimestampMs: Int64? {
+        UpdateTimestampParser.parseISO8601Milliseconds(pubDate)
+    }
+
+    public func isSameVersionNewerBuild(
+        than currentVersion: String,
+        currentBuildTimestampMs: Int64?
+    ) -> Bool {
+        let localNorm = SemanticVersion(parsing: currentVersion)?.normalizedString
+            ?? currentVersion.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        let remoteNorm = SemanticVersion(parsing: latestVersion)?.normalizedString
+            ?? latestVersion.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        guard !localNorm.isEmpty, !remoteNorm.isEmpty, localNorm == remoteNorm else {
+            return false
+        }
+        guard let remoteMs = pubDateTimestampMs, let localMs = currentBuildTimestampMs else {
+            return false
+        }
+        // Use strict greater-than so equal timestamps, dev builds, or newer local builds never loop.
+        return remoteMs > localMs
+    }
+
+    public func isNewer(than currentVersion: String, currentBuildTimestampMs: Int64? = nil) -> Bool {
+        if SemanticVersion.isUpdateAvailable(latest: latestVersion, current: currentVersion) {
+            return true
+        }
+        return isSameVersionNewerBuild(
+            than: currentVersion,
+            currentBuildTimestampMs: currentBuildTimestampMs
+        )
     }
 }

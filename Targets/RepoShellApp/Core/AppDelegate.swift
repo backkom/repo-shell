@@ -147,7 +147,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusRedDotView?.isHidden = (update == nil)
         if let button = statusItem?.button {
             if let update {
-                button.toolTip = "\(AppConstants.appName) — " + String(format: L("New version v%@ available", "发现新版本 v%@"), update.latestVersion)
+                let text = update.isSameVersionRebuild
+                    ? String(format: L("Update build for v%@ available", "发现 v%@ 更新构建"), update.latestVersion)
+                    : String(format: L("New version v%@ available", "发现新版本 v%@"), update.latestVersion)
+                button.toolTip = "\(AppConstants.appName) — \(text)"
             } else {
                 button.toolTip = AppConstants.appName
             }
@@ -158,8 +161,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let item = statusItem else { return }
         let menu = NSMenu()
         if let update = AppContainer.shared.updateController.availableUpdate {
+            let upgradeTitle = update.isSameVersionRebuild
+                ? String(format: L("Update build for v%@…", "发现 v%@ 更新构建（点击覆盖更新）…"), update.latestVersion)
+                : String(format: L("Update to v%@…", "发现新版本 v%@（点击升级）…"), update.latestVersion)
             let upgradeItem = NSMenuItem(
-                title: String(format: L("Update to v%@…", "发现新版本 v%@（点击升级）…"), update.latestVersion),
+                title: upgradeTitle,
                 action: #selector(upgradeAppAction),
                 keyEquivalent: ""
             )
@@ -294,8 +300,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         aboutItem.target = self
         appMenu.addItem(aboutItem)
         if let update = AppContainer.shared.updateController.availableUpdate {
+            let upgradeTitle = update.isSameVersionRebuild
+                ? String(format: L("Update build for v%@…", "发现 v%@ 更新构建（点击覆盖更新）…"), update.latestVersion)
+                : String(format: L("Update to v%@…", "发现新版本 v%@（点击升级）…"), update.latestVersion)
             let upgradeItem = NSMenuItem(
-                title: String(format: L("Update to v%@…", "发现新版本 v%@（点击升级）…"), update.latestVersion),
+                title: upgradeTitle,
                 action: #selector(upgradeAppAction),
                 keyEquivalent: ""
             )

@@ -22,6 +22,10 @@
 	<string>Copyright © 2026 leaf (flying_butterfly@126.com)</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>RepoShellBuildTimeUnix</key>
+	<string>$(REPOSHELL_BUILD_TIME_UNIX)</string>
+	<key>RepoShellBuildPubDate</key>
+	<string>$(REPOSHELL_BUILD_PUB_DATE)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>LSUIElement</key>

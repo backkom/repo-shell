@@ -4,6 +4,17 @@ import RepoShellShared
 struct UpdateWindowView: View {
     @ObservedObject private var updateController = AppContainer.shared.updateController
 
+    private var displayedUpdate: AppUpdateState? {
+        switch updateController.phase {
+        case .available(let update),
+             .downloading(_, let update),
+             .installing(let update):
+            return update
+        default:
+            return updateController.availableUpdate ?? updateController.latestManifest
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
@@ -13,30 +24,35 @@ struct UpdateWindowView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(L("RepoShell Software Update", "RepoShell 软件更新"))
                         .font(.title3.bold())
-                    if let update = updateController.availableUpdate {
+                    subtitleView
+                    if let localBuild = formattedBuildDate(AppConstants.currentBuildPubDate) {
                         Text(String(
-                            format: L("Version %@ is available (you have %@).", "发现新版本 %@（当前版本 %@）。"),
-                            update.latestVersion,
-                            AppConstants.currentVersion
+                            format: L("Current: %@ (build %@)", "当前版本：%@（构建时间 %@）"),
+                            AppConstants.currentVersion,
+                            localBuild
                         ))
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    } else {
-                        Text(String(
-                            format: L("Current version: %@", "当前版本：%@"),
-                            AppConstants.currentVersion
-                        ))
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundColor(.secondary)
                     }
                 }
                 Spacer()
             }
 
-            if let update = updateController.availableUpdate {
+            if let update = displayedUpdate {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("Release Notes", "更新说明"))
-                        .font(.headline)
+                    HStack {
+                        Text(L("Release Notes", "更新说明"))
+                            .font(.headline)
+                        Spacer()
+                        if let remoteBuild = formattedBuildDate(update.pubDate) {
+                            Text(String(
+                                format: L("Build time: %@", "构建时间：%@"),
+                                remoteBuild
+                            ))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        }
+                    }
                     ScrollView {
                         Text(update.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                              ? L("No release notes provided.", "暂无更新日志。")
@@ -61,9 +77,11 @@ struct UpdateWindowView: View {
             statusProgressView
 
             HStack {
-                if let update = updateController.availableUpdate,
+                if let update = displayedUpdate,
                    let pageURL = URL(string: update.htmlURL) {
-                    Button(L("View on GitHub", "在 GitHub 查看")) {
+                    Button(update.htmlURL.lowercased().hasSuffix(".dmg")
+                           ? L("Download DMG", "下载 DMG")
+                           : L("Open Download Link", "打开下载链接")) {
                         NSWorkspace.shared.open(pageURL)
                     }
                 }
@@ -82,7 +100,9 @@ struct UpdateWindowView: View {
                     Button(L("Later", "稍后提醒")) {
                         NSApp.keyWindow?.close()
                     }
-                    Button(L("Upgrade & Relaunch", "立即升级并重启")) {
+                    Button(update.isSameVersionRebuild
+                           ? L("Reinstall & Relaunch", "立即覆盖更新并重启")
+                           : L("Upgrade & Relaunch", "立即升级并重启")) {
                         updateController.installUpdate(update)
                     }
                     .buttonStyle(.borderedProminent)
@@ -90,7 +110,7 @@ struct UpdateWindowView: View {
                     Button(L("Close", "关闭")) {
                         NSApp.keyWindow?.close()
                     }
-                    if let update = updateController.availableUpdate {
+                    if let update = displayedUpdate {
                         Button(L("Retry Upgrade", "重试升级")) {
                             updateController.installUpdate(update)
                         }
@@ -121,12 +141,56 @@ struct UpdateWindowView: View {
     }
 
     @ViewBuilder
+    private var subtitleView: some View {
+        if let update = displayedUpdate {
+            if update.isSameVersionRebuild {
+                Text(String(
+                    format: L("A newer build of version %@ is available (%@). Reinstall and relaunch?", "检测到版本 %@ 的更新构建（%@），是否立即覆盖安装并重启？"),
+                    update.latestVersion,
+                    formattedBuildDate(update.pubDate) ?? L("latest", "最新")
+                ))
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            } else if case .downloading(_, let active) = updateController.phase, active.latestVersion == AppConstants.currentVersion {
+                Text(String(
+                    format: L("Reinstalling version %@ from the latest published build.", "正在覆盖重装版本 %@ 的最新发布构建。"),
+                    active.latestVersion
+                ))
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            } else if case .installing(let active) = updateController.phase, active.latestVersion == AppConstants.currentVersion {
+                Text(String(
+                    format: L("Reinstalling version %@ from the latest published build.", "正在覆盖重装版本 %@ 的最新发布构建。"),
+                    active.latestVersion
+                ))
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            } else {
+                Text(String(
+                    format: L("Version %@ is available (you have %@).", "发现新版本 %@（当前版本 %@）。"),
+                    update.latestVersion,
+                    AppConstants.currentVersion
+                ))
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            }
+        } else {
+            Text(String(
+                format: L("Current version: %@", "当前版本：%@"),
+                AppConstants.currentVersion
+            ))
+            .font(.subheadline)
+            .foregroundColor(.secondary)
+        }
+    }
+
+    @ViewBuilder
     private var statusProgressView: some View {
         switch updateController.phase {
         case .checking:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(L("Checking GitHub Releases…", "正在检测 GitHub 最新版本…"))
+                Text(L("Checking for updates…", "正在检测最新版本…"))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -151,5 +215,15 @@ struct UpdateWindowView: View {
         default:
             EmptyView()
         }
+    }
+
+    private func formattedBuildDate(_ isoString: String?) -> String? {
+        guard let date = UpdateTimestampParser.parseISO8601Date(isoString) else {
+            return nil
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.timeZone = .current
+        return formatter.string(from: date)
     }
 }

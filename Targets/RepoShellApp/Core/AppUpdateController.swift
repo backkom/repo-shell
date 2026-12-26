@@ -18,6 +18,7 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
 
     @Published private(set) var phase: UpdatePhase = .idle
     @Published private(set) var availableUpdate: AppUpdateState?
+    @Published private(set) var latestManifest: AppUpdateState?
 
     private let storage: SharedStorage
     private var periodicTimer: Timer?
@@ -26,6 +27,7 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
     private var activeDownloadTask: URLSessionDownloadTask?
     private var downloadContinuation: CheckedContinuation<URL, Error>?
     private var activeDownloadUpdate: AppUpdateState?
+    private var lastPromptedUpdateKey: String?
     private var isCancelledByUser = false
 
     init(storage: SharedStorage = .shared) {
@@ -38,10 +40,10 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
 
         initialCheckTask?.cancel()
         initialCheckTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, let self else { return }
             if self.storage.loadConfig().preferences.autoCheckUpdates {
-                await self.checkForUpdates(userInitiated: false)
+                await self.checkForUpdates(userInitiated: false, promptOnAvailable: true)
             }
         }
 
@@ -50,7 +52,7 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.storage.loadConfig().preferences.autoCheckUpdates {
-                    await self.checkForUpdates(userInitiated: false)
+                    await self.checkForUpdates(userInitiated: false, promptOnAvailable: true)
                 }
             }
         }
@@ -63,7 +65,7 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
         periodicTimer = nil
     }
 
-    func checkForUpdates(userInitiated: Bool) async {
+    func checkForUpdates(userInitiated: Bool, promptOnAvailable: Bool = false) async {
         switch phase {
         case .checking, .downloading, .installing:
             if userInitiated, availableUpdate != nil {
@@ -77,16 +79,34 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
         phase = .checking
         do {
             let result = try await AppUpdateClient().checkForUpdate(
-                repoSlug: AppConstants.githubRepoSlug,
-                currentVersion: AppConstants.currentVersion
+                manifestURL: AppConstants.updaterManifestURL,
+                currentVersion: AppConstants.currentVersion,
+                currentBuildTimestampMs: AppConstants.currentBuildTimestampMs,
+                platformKey: AppConstants.currentArchitecturePlatformKey
             )
             switch result {
             case .updateAvailable(let info):
+                latestManifest = info
                 applyAvailableUpdate(info)
-                if userInitiated {
+                let updateKey = promptKey(for: info)
+                if userInitiated || (promptOnAvailable && lastPromptedUpdateKey != updateKey) {
+                    lastPromptedUpdateKey = updateKey
                     AppContainer.shared.windowCoordinator.openUpdateWindow()
                 }
-            case .upToDate(_, _), .noPublishedRelease:
+            case .upToDate(_, _, let latestState):
+                latestManifest = latestState
+                clearAvailableUpdate(nextPhase: .upToDate(Date()))
+                if userInitiated {
+                    AlertHelper.showInfo(
+                        L("You're Up to Date", "已是最新版本"),
+                        message: String(
+                            format: L("RepoShell %@ is currently the newest version available.", "当前 RepoShell %@ 已是最新版本。"),
+                            AppConstants.currentVersion
+                        )
+                    )
+                }
+            case .noPublishedRelease:
+                latestManifest = nil
                 clearAvailableUpdate(nextPhase: .upToDate(Date()))
                 if userInitiated {
                     AlertHelper.showInfo(
@@ -106,6 +126,45 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
             }
             if userInitiated {
                 AlertHelper.showError(error, title: L("Update Check Failed", "检查更新失败"))
+            }
+        }
+    }
+
+    func forceReinstallLatest() {
+        switch phase {
+        case .checking, .downloading, .installing:
+            return
+        default:
+            break
+        }
+
+        phase = .checking
+        Task {
+            do {
+                guard let latest = try await AppUpdateClient().fetchLatestManifest(
+                    manifestURL: AppConstants.updaterManifestURL,
+                    platformKey: AppConstants.currentArchitecturePlatformKey,
+                    currentVersion: AppConstants.currentVersion
+                ) else {
+                    phase = .idle
+                    AlertHelper.showInfo(
+                        L("No Update Package Found", "未找到更新包"),
+                        message: L("No published package is currently available on the update server.", "更新服务器上暂无可用安装包。")
+                    )
+                    return
+                }
+                latestManifest = latest
+                var reinstallTarget = latest
+                reinstallTarget.isSameVersionRebuild = !SemanticVersion.isUpdateAvailable(
+                    latest: latest.latestVersion,
+                    current: AppConstants.currentVersion
+                )
+                phase = .idle
+                AppContainer.shared.windowCoordinator.openUpdateWindow()
+                installUpdate(reinstallTarget)
+            } catch {
+                phase = .failed(error.localizedDescription)
+                AlertHelper.showError(error, title: L("Reinstall Failed", "重装失败"))
             }
         }
     }
@@ -147,6 +206,24 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
         Task {
             do {
                 let archiveURL = try await downloadArchive(from: downloadURL)
+                guard let signature = update.signature?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !signature.isEmpty else {
+                    try? FileManager.default.removeItem(at: archiveURL)
+                    throw AppUpdateClientError.missingSignature
+                }
+                let publicKey = AppConstants.updaterPublicKey
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try AppUpdateSignatureVerifier.verify(
+                            fileURL: archiveURL,
+                            signatureBase64: signature,
+                            publicKeyBase64: publicKey
+                        )
+                    }.value
+                } catch {
+                    try? FileManager.default.removeItem(at: archiveURL)
+                    throw error
+                }
                 phase = .installing(update)
                 try await stageAndLaunchUpdater(archiveURL: archiveURL, assetName: update.assetName ?? downloadURL.lastPathComponent)
             } catch is CancellationError {
@@ -256,10 +333,18 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
 
     // MARK: - Private Helpers
 
+    private func promptKey(for info: AppUpdateState) -> String {
+        "\(info.latestVersion)#\(info.pubDate ?? "")"
+    }
+
     private func syncCachedStateWithCurrentVersion() {
         if let cached = storage.loadUpdateState() {
-            if cached.isNewer(than: AppConstants.currentVersion) {
+            if cached.isNewer(
+                than: AppConstants.currentVersion,
+                currentBuildTimestampMs: AppConstants.currentBuildTimestampMs
+            ) {
                 availableUpdate = cached
+                latestManifest = cached
                 phase = .available(cached)
                 AppConstants.postDistributed(.updateStateDidUpdate)
             } else {
@@ -284,11 +369,16 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
 
     private func downloadArchive(from url: URL) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 30
             config.timeoutIntervalForResource = 600
             let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
             var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue("no-cache", forHTTPHeaderField: "Pragma")
             request.setValue("\(AppConstants.appName)/\(AppConstants.currentVersion)", forHTTPHeaderField: "User-Agent")
             let task = session.downloadTask(with: request)
             self.downloadSession = session
@@ -338,6 +428,16 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
             guard dittoRes.exitCode == 0 else {
                 throw NSError(domain: "RepoShellUpdate", code: 3, userInfo: [
                     NSLocalizedDescriptionKey: L("Failed to copy RepoShell.app from DMG.", "从 DMG 复制 RepoShell.app 失败。")
+                ])
+            }
+        } else if lowerName.hasSuffix(".tar.gz") || lowerName.hasSuffix(".tgz") {
+            let tarRes = try await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/tar"),
+                arguments: ["-xzf", archiveURL.path, "-C", extractedDir.path]
+            )
+            guard tarRes.exitCode == 0 else {
+                throw NSError(domain: "RepoShellUpdate", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: L("Failed to extract downloaded update archive.", "解压下载的更新包失败。") + " \(tarRes.stderrString)"
                 ])
             }
         } else {
@@ -394,6 +494,11 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
           sleep 0.1
         done
 
+        if /usr/bin/pgrep -x "RepoShellFinderSync" >/dev/null 2>&1; then
+          /usr/bin/pkill -x "RepoShellFinderSync" 2>/dev/null || true
+          sleep 0.2
+        fi
+
         BACKUP_APP="${TARGET_APP}.backup-$$"
         rm -rf "$BACKUP_APP"
         if [ -e "$TARGET_APP" ]; then
@@ -413,7 +518,7 @@ final class AppUpdateController: NSObject, ObservableObject, URLSessionDownloadD
         /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
         LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         if [ -x "$LSREGISTER" ]; then
-          "$LSREGISTER" -f "$TARGET_APP" 2>/dev/null || true
+          "$LSREGISTER" -f -R -trusted "$TARGET_APP" 2>/dev/null || true
         fi
         APPEX="$TARGET_APP/Contents/PlugIns/RepoShellFinderSync.appex"
         if [ -d "$APPEX" ]; then

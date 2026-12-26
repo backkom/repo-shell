@@ -13,6 +13,9 @@ public enum AppConstants {
     public static let developerEmail = "flying_butterfly@126.com"
     public static let defaultVersion = "0.1.5"
     public static let defaultBuildNumber = "1"
+    public static let updaterAppSlug = "repo-shell"
+    public static let defaultUpdaterManifestURL = "https://leafserver.work:9443/downloads/repo-shell/darwin/latest.json"
+    public static let defaultUpdaterPublicKey = "rsItrY+oh3/oubEbkG/Se0hN49JiYcZStgFfY86Tuno="
     public static let githubRepo = "backkom/repo-shell"
     public static let copyright = "Copyright © 2026 leaf (flying_butterfly@126.com)"
 
@@ -30,6 +33,65 @@ public enum AppConstants {
             return build
         }
         return defaultBuildNumber
+    }
+
+    public static var updaterManifestURL: URL {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "RepoShellUpdaterManifestURL") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("$("), let url = URL(string: trimmed) {
+                return url
+            }
+        }
+        return URL(string: defaultUpdaterManifestURL)!
+    }
+
+    public static var updaterPublicKey: String {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "RepoShellUpdaterPublicKey") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("$(") {
+                return trimmed
+            }
+        }
+        return defaultUpdaterPublicKey
+    }
+
+    public static var currentBuildTimeUnix: Int64 {
+        if let num = Bundle.main.object(forInfoDictionaryKey: "RepoShellBuildTimeUnix") as? NSNumber {
+            return num.int64Value
+        }
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "RepoShellBuildTimeUnix") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("$("), let parsed = Int64(trimmed) {
+                return parsed
+            }
+        }
+        return 0
+    }
+
+    public static var currentBuildPubDate: String? {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "RepoShellBuildPubDate") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("$(") {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    public static var currentBuildTimestampMs: Int64? {
+        if let pubDateMs = UpdateTimestampParser.parseISO8601Milliseconds(currentBuildPubDate) {
+            return pubDateMs
+        }
+        let unix = currentBuildTimeUnix
+        return unix > 0 ? unix * 1000 : nil
+    }
+
+    public static var currentArchitecturePlatformKey: String {
+        #if arch(arm64)
+        return "darwin-aarch64"
+        #else
+        return "darwin-x86_64"
+        #endif
     }
 
     public static var githubRepoSlug: String {
@@ -168,5 +230,31 @@ public enum PathUtils {
 
     public static func isPath(_ path: String, insideOrEqualTo root: String) -> Bool {
         relativePath(of: path, inside: root) != nil
+    }
+}
+
+public enum UpdateTimestampParser {
+    public static func parseISO8601Date(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: trimmed) {
+            return date
+        }
+
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: trimmed)
+    }
+
+    public static func parseISO8601Milliseconds(_ raw: String?) -> Int64? {
+        guard let date = parseISO8601Date(raw) else {
+            return nil
+        }
+        return Int64((date.timeIntervalSince1970 * 1000.0).rounded())
     }
 }

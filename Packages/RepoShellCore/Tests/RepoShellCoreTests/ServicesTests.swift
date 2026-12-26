@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import RepoShellShared
 @testable import RepoShellServices
@@ -327,52 +328,161 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(AppConstants.developerName, "leaf")
         XCTAssertEqual(AppConstants.developerEmail, "flying_butterfly@126.com")
         XCTAssertEqual(AppConstants.defaultVersion, "0.1.5")
+        XCTAssertEqual(AppConstants.updaterAppSlug, "repo-shell")
         XCTAssertEqual(AppConstants.githubRepo, "backkom/repo-shell")
 
-        let releaseJSON = """
-        {
-          "tag_name": "v0.2.0",
-          "name": "RepoShell 0.2.0",
-          "body": "Bug fixes and improvements",
-          "html_url": "https://github.com/backkom/repo-shell/releases/tag/v0.2.0",
-          "draft": false,
-          "prerelease": false,
-          "published_at": "2026-11-26T08:00:00Z",
-          "assets": [
+        let baseMs = try XCTUnwrap(UpdateTimestampParser.parseISO8601Milliseconds("2026-12-26T10:00:00.000Z"))
+        let plainMs = try XCTUnwrap(UpdateTimestampParser.parseISO8601Milliseconds("2026-12-26T10:00:00Z"))
+        XCTAssertEqual(baseMs, plainMs)
+        XCTAssertNil(UpdateTimestampParser.parseISO8601Milliseconds("not-a-date"))
+
+        let manifestURL = URL(string: "https://leafserver.work:9443/downloads/repo-shell/darwin/latest.json")!
+        let archiveData = Data("reposhell-signed-payload-bytes".utf8)
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+        let archiveHex = AppUpdateSignatureVerifier.sha256Hex(data: archiveData)
+        let signatureBase64 = try privateKey.signature(
+            for: Data("\(AppUpdateSignatureVerifier.signingDomainPrefix)\(archiveHex)".utf8)
+        ).base64EncodedString()
+
+        // Signature verifier checks
+        XCTAssertNoThrow(try AppUpdateSignatureVerifier.verify(
+            data: archiveData,
+            signatureBase64: signatureBase64,
+            publicKeyBase64: publicKeyBase64
+        ))
+        XCTAssertThrowsError(try AppUpdateSignatureVerifier.verify(
+            data: Data("tampered-bytes".utf8),
+            signatureBase64: signatureBase64,
+            publicKeyBase64: publicKeyBase64
+        ))
+        let wrongKeyBase64 = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        XCTAssertThrowsError(try AppUpdateSignatureVerifier.verify(
+            data: archiveData,
+            signatureBase64: signatureBase64,
+            publicKeyBase64: wrongKeyBase64
+        ))
+        XCTAssertThrowsError(try AppUpdateSignatureVerifier.verify(
+            data: archiveData,
+            signatureBase64: "not-valid-base64!!!",
+            publicKeyBase64: publicKeyBase64
+        ))
+        XCTAssertThrowsError(try AppUpdateSignatureVerifier.verify(
+            data: archiveData,
+            signatureBase64: "",
+            publicKeyBase64: publicKeyBase64
+        ))
+        XCTAssertThrowsError(try AppUpdateSignatureVerifier.verify(
+            data: archiveData,
+            signatureBase64: signatureBase64,
+            publicKeyBase64: "invalid-key"
+        ))
+
+        let makeManifestJSON: (String, String) -> String = { version, pubDate in
+            """
             {
-              "name": "RepoShell-0.2.0-macOS.dmg",
-              "browser_download_url": "https://github.com/backkom/repo-shell/releases/download/v0.2.0/RepoShell-0.2.0-macOS.dmg",
-              "size": 123456
-            },
-            {
-              "name": "RepoShell-0.2.0-macOS.zip",
-              "browser_download_url": "https://github.com/backkom/repo-shell/releases/download/v0.2.0/RepoShell-0.2.0-macOS.zip",
-              "size": 120000
+              "version": "\(version)",
+              "notes": "RepoShell \(version)",
+              "pub_date": "\(pubDate)",
+              "dmg_url": "https://leafserver.work:9443/downloads/repo-shell/darwin/repo-shell_darwin_universal.dmg",
+              "platforms": {
+                "darwin-aarch64": {
+                  "signature": "\(signatureBase64)",
+                  "url": "https://leafserver.work:9443/downloads/repo-shell/darwin/repo-shell_darwin_universal.app.tar.gz"
+                },
+                "darwin-x86_64": {
+                  "signature": "\(signatureBase64)",
+                  "url": "https://leafserver.work:9443/downloads/repo-shell/darwin/repo-shell_darwin_universal.app.tar.gz"
+                }
+              }
             }
-          ]
+            """
         }
-        """
-        let client = AppUpdateClient { request in
+
+        // Higher SemVer update + Cache-Control header check
+        let higherClient = AppUpdateClient { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cache-Control"), "no-cache")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Pragma"), "no-cache")
             let response = HTTPURLResponse(
                 url: try XCTUnwrap(request.url),
                 statusCode: 200,
                 httpVersion: nil,
                 headerFields: nil
             )!
-            return (Data(releaseJSON.utf8), response)
+            return (Data(makeManifestJSON("0.2.0", "2026-12-26T10:05:00.000Z").utf8), response)
         }
 
-        let result = try await client.checkForUpdate(repoSlug: "backkom/repo-shell", currentVersion: "0.1.0")
-        guard case .updateAvailable(let info) = result else {
-            return XCTFail("Expected updateAvailable, got \(result)")
+        let higherResult = try await higherClient.checkForUpdate(
+            manifestURL: manifestURL,
+            currentVersion: "0.1.5",
+            currentBuildTimestampMs: baseMs,
+            platformKey: "darwin-aarch64"
+        )
+        guard case .updateAvailable(let higherInfo) = higherResult else {
+            return XCTFail("Expected updateAvailable, got \(higherResult)")
         }
-        XCTAssertEqual(info.latestVersion, "0.2.0")
-        XCTAssertEqual(info.assetName, "RepoShell-0.2.0-macOS.zip")
-        XCTAssertEqual(info.downloadURL, "https://github.com/backkom/repo-shell/releases/download/v0.2.0/RepoShell-0.2.0-macOS.zip")
+        XCTAssertEqual(higherInfo.latestVersion, "0.2.0")
+        XCTAssertFalse(higherInfo.isSameVersionRebuild)
+        XCTAssertEqual(higherInfo.assetName, "repo-shell_darwin_universal.app.tar.gz")
+        XCTAssertEqual(higherInfo.downloadURL, "https://leafserver.work:9443/downloads/repo-shell/darwin/repo-shell_darwin_universal.app.tar.gz")
+        XCTAssertEqual(higherInfo.htmlURL, "https://leafserver.work:9443/downloads/repo-shell/darwin/repo-shell_darwin_universal.dmg")
+        XCTAssertEqual(higherInfo.signature, signatureBase64)
+        XCTAssertEqual(higherInfo.pubDate, "2026-12-26T10:05:00.000Z")
 
-        let upToDateResult = try await client.checkForUpdate(repoSlug: "backkom/repo-shell", currentVersion: "0.2.0")
-        XCTAssertEqual(upToDateResult, .upToDate(currentVersion: "0.2.0", latestVersion: "0.2.0"))
+        // Same version newer/equal/older/nil local timestamp
+        let sameVersionClient = AppUpdateClient { request in
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (Data(makeManifestJSON("0.1.5", "2026-12-26T10:05:00.000Z").utf8), response)
+        }
 
+        let newerBuildResult = try await sameVersionClient.checkForUpdate(
+            manifestURL: manifestURL,
+            currentVersion: "0.1.5",
+            currentBuildTimestampMs: baseMs,
+            platformKey: "darwin-x86_64"
+        )
+        guard case .updateAvailable(let rebuildInfo) = newerBuildResult else {
+            return XCTFail("Expected same-version rebuild updateAvailable, got \(newerBuildResult)")
+        }
+        XCTAssertTrue(rebuildInfo.isSameVersionRebuild)
+
+        let equalBuildResult = try await sameVersionClient.checkForUpdate(
+            manifestURL: manifestURL,
+            currentVersion: "0.1.5",
+            currentBuildTimestampMs: baseMs + 300_000,
+            platformKey: "darwin-aarch64"
+        )
+        guard case .upToDate(_, let equalLatest, _) = equalBuildResult else {
+            return XCTFail("Expected upToDate for equal timestamp, got \(equalBuildResult)")
+        }
+        XCTAssertEqual(equalLatest, "0.1.5")
+
+        let olderBuildResult = try await sameVersionClient.checkForUpdate(
+            manifestURL: manifestURL,
+            currentVersion: "0.1.5",
+            currentBuildTimestampMs: baseMs + 600_000,
+            platformKey: "darwin-aarch64"
+        )
+        guard case .upToDate = olderBuildResult else {
+            return XCTFail("Expected upToDate when local build is newer, got \(olderBuildResult)")
+        }
+
+        let nilLocalResult = try await sameVersionClient.checkForUpdate(
+            manifestURL: manifestURL,
+            currentVersion: "0.1.5",
+            currentBuildTimestampMs: nil,
+            platformKey: "darwin-aarch64"
+        )
+        guard case .upToDate = nilLocalResult else {
+            return XCTFail("Expected upToDate when local build timestamp is nil, got \(nilLocalResult)")
+        }
+
+        // 404 -> noPublishedRelease
         let notFoundClient = AppUpdateClient { request in
             let response = HTTPURLResponse(
                 url: try XCTUnwrap(request.url),
@@ -382,20 +492,38 @@ final class ServicesTests: XCTestCase {
             )!
             return (Data(), response)
         }
-        let noReleaseResult = try await notFoundClient.checkForUpdate(repoSlug: "backkom/repo-shell", currentVersion: "0.1.0")
+        let noReleaseResult = try await notFoundClient.checkForUpdate(
+            manifestURL: manifestURL,
+            currentVersion: "0.1.5",
+            currentBuildTimestampMs: baseMs,
+            platformKey: "darwin-aarch64"
+        )
         XCTAssertEqual(noReleaseResult, .noPublishedRelease)
 
+        // Codable round-trip (new fields + legacy JSON without new fields)
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let storage = SharedStorage(baseDirectoryURL: dir)
-        try storage.saveUpdateState(info)
+        try storage.saveUpdateState(rebuildInfo)
         let loaded = try XCTUnwrap(storage.loadUpdateState())
-        XCTAssertEqual(loaded.latestVersion, info.latestVersion)
-        XCTAssertEqual(loaded.tagName, info.tagName)
-        XCTAssertEqual(loaded.downloadURL, info.downloadURL)
-        XCTAssertEqual(loaded.assetName, info.assetName)
-        XCTAssertEqual(loaded.assetSize, info.assetSize)
+        XCTAssertEqual(loaded.latestVersion, rebuildInfo.latestVersion)
+        XCTAssertEqual(loaded.pubDate, rebuildInfo.pubDate)
+        XCTAssertEqual(loaded.signature, rebuildInfo.signature)
+        XCTAssertTrue(loaded.isSameVersionRebuild)
         try storage.saveUpdateState(nil)
         XCTAssertNil(storage.loadUpdateState())
+
+        let legacyUpdateJSON = """
+        {
+          "latestVersion": "0.2.0",
+          "tagName": "v0.2.0",
+          "htmlURL": "https://leafserver.work:9443/downloads/repo-shell/darwin/repo-shell_darwin_universal.dmg"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AppUpdateState.self, from: Data(legacyUpdateJSON.utf8))
+        XCTAssertEqual(decodedLegacy.latestVersion, "0.2.0")
+        XCTAssertNil(decodedLegacy.pubDate)
+        XCTAssertNil(decodedLegacy.signature)
+        XCTAssertFalse(decodedLegacy.isSameVersionRebuild)
     }
 }

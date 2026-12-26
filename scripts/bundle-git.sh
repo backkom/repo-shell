@@ -12,10 +12,20 @@ elif [[ -x "${SRCROOT}/third_party/portable-git/bin/git" ]]; then
 else
   # Fallback for local builds: assemble relocatable git tree from Xcode / CLT toolchain
   SOURCE_GIT_DIR=""
-  for candidate in \
-    "/Applications/Xcode.app/Contents/Developer/usr" \
-    "/Library/Developer/CommandLineTools/usr" \
-    "/opt/homebrew"; do
+  if [[ "${ARCHS:-}" == *arm64* && "${ARCHS:-}" == *x86_64* ]]; then
+    CANDIDATES=(
+      "/Library/Developer/CommandLineTools/usr"
+      "/Applications/Xcode.app/Contents/Developer/usr"
+      "/opt/homebrew"
+    )
+  else
+    CANDIDATES=(
+      "/Applications/Xcode.app/Contents/Developer/usr"
+      "/Library/Developer/CommandLineTools/usr"
+      "/opt/homebrew"
+    )
+  fi
+  for candidate in "${CANDIDATES[@]}"; do
     if [[ -x "${candidate}/bin/git" && -d "${candidate}/libexec/git-core" ]]; then
       SOURCE_GIT_DIR="${candidate}"
       break

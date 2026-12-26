@@ -153,7 +153,10 @@ final class FinderSync: FIFinderSync {
             if let repo = repo, let snap = snap, snapshotsByRepo[repo.path] == nil {
                 snapshotsByRepo[repo.path] = snap
             }
-            let availVer: String? = (latestUpdate?.isNewer(than: AppConstants.currentVersion) == true) ? latestUpdate?.latestVersion : nil
+            let availVer: String? = (latestUpdate?.isNewer(
+                than: AppConstants.currentVersion,
+                currentBuildTimestampMs: AppConstants.currentBuildTimestampMs
+            ) == true) ? latestUpdate?.latestVersion : nil
             return (latestCfg, repo, snap, diffLaterState, availVer)
         }
 

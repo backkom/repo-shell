@@ -172,9 +172,24 @@ struct GeneralTabView: View {
             // About & Updates
             Section(header: Text(L("About & Updates", "关于与软件更新"))) {
                 LabeledContent(L("Version", "版本号")) {
-                    Text("\(AppConstants.currentVersion) (\(AppConstants.currentBuildNumber))")
-                        .foregroundColor(.secondary)
-                        .textSelection(.enabled)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("\(AppConstants.currentVersion) (\(AppConstants.currentBuildNumber))")
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                        if let buildText = formattedBuildDate(AppConstants.currentBuildPubDate) {
+                            Text(String(format: L("Local build: %@", "本地构建：%@"), buildText))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                if let latest = updateController.latestManifest {
+                    LabeledContent(L("Remote Latest", "远端最新")) {
+                        Text(remoteSummaryText(latest))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                    }
                 }
                 LabeledContent(L("Developer", "开发者")) {
                     HStack(spacing: 6) {
@@ -197,10 +212,12 @@ struct GeneralTabView: View {
                         Circle()
                             .fill(Color.red)
                             .frame(width: 8, height: 8)
-                        Text(String(format: L("New version v%@ available", "发现新版本 v%@"), update.latestVersion))
+                        Text(update.isSameVersionRebuild
+                             ? String(format: L("Update build for v%@ available", "发现 v%@ 更新构建"), update.latestVersion)
+                             : String(format: L("New version v%@ available", "发现新版本 v%@"), update.latestVersion))
                             .foregroundColor(.primary)
                         Spacer()
-                        Button(L("Upgrade Now…", "立即升级…")) {
+                        Button(update.isSameVersionRebuild ? L("Reinstall Now…", "覆盖更新…") : L("Upgrade Now…", "立即升级…")) {
                             updateController.startUpgrade()
                         }
                         .buttonStyle(.borderedProminent)
@@ -226,17 +243,23 @@ struct GeneralTabView: View {
                         Spacer()
                     }
 
+                    Button(L("Force Reinstall", "强制覆盖重装")) {
+                        if AlertHelper.confirm(
+                            title: L("Force Reinstall", "强制覆盖重装"),
+                            message: L("Download and reinstall the latest signed build from the update server, even if the version matches?", "确定从更新服务器下载并强制覆盖重装最新签名构建（即使版本号相同）？"),
+                            confirmTitle: L("Reinstall", "重装")
+                        ) {
+                            updateController.forceReinstallLatest()
+                        }
+                    }
+                    .disabled(isUpdaterBusy)
+
                     Button(L("Check for Updates", "检查更新")) {
                         Task {
                             await updateController.checkForUpdates(userInitiated: true)
                         }
                     }
-                    .disabled({
-                        if case .checking = updateController.phase { return true }
-                        if case .downloading = updateController.phase { return true }
-                        if case .installing = updateController.phase { return true }
-                        return false
-                    }())
+                    .disabled(isUpdaterBusy)
                 }
             }
         }
@@ -281,6 +304,32 @@ struct GeneralTabView: View {
                 gitVersionText = error.localizedDescription
             }
         }
+    }
+
+    private var isUpdaterBusy: Bool {
+        switch updateController.phase {
+        case .checking, .downloading, .installing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func formattedBuildDate(_ isoString: String?) -> String? {
+        guard let date = UpdateTimestampParser.parseISO8601Date(isoString) else {
+            return nil
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.timeZone = .current
+        return formatter.string(from: date)
+    }
+
+    private func remoteSummaryText(_ latest: AppUpdateState) -> String {
+        if let buildText = formattedBuildDate(latest.pubDate) {
+            return "\(latest.latestVersion) (\(buildText))"
+        }
+        return latest.latestVersion
     }
 
     private func checkExtensionStatus() {

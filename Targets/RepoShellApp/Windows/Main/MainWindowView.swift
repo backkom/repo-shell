@@ -24,14 +24,16 @@ struct MainWindowView: View {
                     Circle()
                         .fill(Color.red)
                         .frame(width: 8, height: 8)
-                    Text(String(
-                        format: L("New version v%@ is available (current %@).", "发现新版本 v%@（当前版本 %@）。"),
-                        update.latestVersion,
-                        AppConstants.currentVersion
-                    ))
+                    Text(update.isSameVersionRebuild
+                         ? String(format: L("Update build for v%@ is available.", "发现 v%@ 更新构建，可覆盖安装。"), update.latestVersion)
+                         : String(
+                             format: L("New version v%@ is available (current %@).", "发现新版本 v%@（当前版本 %@）。"),
+                             update.latestVersion,
+                             AppConstants.currentVersion
+                         ))
                     .font(.subheadline)
                     Spacer()
-                    Button(L("Upgrade Now…", "立即升级…")) {
+                    Button(update.isSameVersionRebuild ? L("Reinstall Now…", "覆盖更新…") : L("Upgrade Now…", "立即升级…")) {
                         updateController.startUpgrade()
                     }
                     .buttonStyle(.borderedProminent)

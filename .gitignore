@@ -27,3 +27,7 @@ dist/
 # Logs & temporary files
 *.log
 *.tmp
+
+# Desktop updater signing keys (never commit)
+scripts/updater-private.key
+scripts/updater-private.key.password

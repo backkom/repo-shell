@@ -43,6 +43,14 @@
 	<string>flying_butterfly@126.com</string>
 	<key>RepoShellGitHubRepo</key>
 	<string>backkom/repo-shell</string>
+	<key>RepoShellBuildTimeUnix</key>
+	<string>$(REPOSHELL_BUILD_TIME_UNIX)</string>
+	<key>RepoShellBuildPubDate</key>
+	<string>$(REPOSHELL_BUILD_PUB_DATE)</string>
+	<key>RepoShellUpdaterManifestURL</key>
+	<string>https://leafserver.work:9443/downloads/repo-shell/darwin/latest.json</string>
+	<key>RepoShellUpdaterPublicKey</key>
+	<string>rsItrY+oh3/oubEbkG/Se0hN49JiYcZStgFfY86Tuno=</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

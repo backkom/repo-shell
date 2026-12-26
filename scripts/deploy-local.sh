@@ -104,11 +104,21 @@ if [[ ! -d "${PROJECT_FILE}" ]]; then
 fi
 
 if [[ ${SKIP_BUILD} -eq 0 ]]; then
+  REPOSHELL_BUILD_TIME_UNIX="${DESKTOP_BUILD_TIME_UNIX:-$(date +%s)}"
+  REPOSHELL_BUILD_PUB_DATE="${DESKTOP_PUB_DATE:-$(date -u -r "${REPOSHELL_BUILD_TIME_UNIX}" '+%Y-%m-%dT%H:%M:%S.000Z')}"
+
+  # Remove cached product plists so ProcessInfoPlistFile always refreshes build timestamps.
+  rm -f \
+    "${DERIVED_DATA}/Build/Products/${CONFIG}/RepoShell.app/Contents/Info.plist" \
+    "${DERIVED_DATA}/Build/Products/${CONFIG}/RepoShell.app/Contents/PlugIns/RepoShellFinderSync.appex/Contents/Info.plist"
+
   XCODEBUILD_ARGS=(
     -project "${PROJECT_FILE}"
     -scheme "${SCHEME}"
     -configuration "${CONFIG}"
     -derivedDataPath "${DERIVED_DATA}"
+    REPOSHELL_BUILD_TIME_UNIX="${REPOSHELL_BUILD_TIME_UNIX}"
+    REPOSHELL_BUILD_PUB_DATE="${REPOSHELL_BUILD_PUB_DATE}"
   )
 
   if [[ ${UNIVERSAL} -eq 1 ]]; then

@@ -1,97 +1,189 @@
+import CryptoKit
 import Foundation
 import RepoShellShared
 
 public enum AppUpdateClientError: LocalizedError, Equatable, Sendable {
-    case invalidRepositorySlug(String)
+    case invalidManifestURL(String)
     case invalidResponse
     case httpError(statusCode: Int, message: String)
     case decodingFailed(String)
+    case unsupportedPlatform(String)
+    case missingSignature
+    case invalidPublicKey
+    case signatureVerificationFailed(String)
 
     public var errorDescription: String? {
         switch self {
-        case .invalidRepositorySlug(let slug):
-            return "Invalid GitHub repository slug: \(slug)"
+        case .invalidManifestURL(let urlString):
+            return "Invalid update manifest URL: \(urlString)"
         case .invalidResponse:
-            return "Invalid response from GitHub Releases API."
+            return "Invalid response from update server."
         case .httpError(let code, let message):
-            return message.isEmpty ? "GitHub API returned HTTP \(code)." : "GitHub API returned HTTP \(code): \(message)"
+            return message.isEmpty
+                ? "Update server returned HTTP \(code)."
+                : "Update server returned HTTP \(code): \(message)"
         case .decodingFailed(let detail):
-            return "Failed to parse GitHub release metadata: \(detail)"
+            return "Failed to parse update manifest metadata: \(detail)"
+        case .unsupportedPlatform(let platform):
+            return "No update artifact is published for platform '\(platform)'."
+        case .missingSignature:
+            return "Update package is missing an Ed25519 signature."
+        case .invalidPublicKey:
+            return "Configured updater public key is missing or invalid."
+        case .signatureVerificationFailed(let detail):
+            return "Update signature verification failed: \(detail)"
         }
     }
 }
 
 public enum AppUpdateCheckResult: Equatable, Sendable {
-    case upToDate(currentVersion: String, latestVersion: String)
+    case upToDate(currentVersion: String, latestVersion: String, latestState: AppUpdateState?)
     case updateAvailable(AppUpdateState)
     case noPublishedRelease
 }
 
-private struct GitHubReleaseAPIModel: Decodable {
-    struct Asset: Decodable {
-        let name: String
-        let browser_download_url: String
-        let size: Int64?
-        let content_type: String?
+public struct DesktopUpdateManifest: Decodable, Equatable, Sendable {
+    public struct PlatformAsset: Decodable, Equatable, Sendable {
+        public let signature: String
+        public let url: String
+
+        public init(signature: String, url: String) {
+            self.signature = signature
+            self.url = url
+        }
     }
 
-    let tag_name: String
-    let name: String?
-    let body: String?
-    let html_url: String
-    let draft: Bool?
-    let prerelease: Bool?
-    let published_at: Date?
-    let assets: [Asset]?
+    public let version: String
+    public let notes: String?
+    public let pub_date: String?
+    public let dmg_url: String?
+    public let platforms: [String: PlatformAsset]
+
+    public init(
+        version: String,
+        notes: String? = nil,
+        pub_date: String? = nil,
+        dmg_url: String? = nil,
+        platforms: [String: PlatformAsset]
+    ) {
+        self.version = version
+        self.notes = notes
+        self.pub_date = pub_date
+        self.dmg_url = dmg_url
+        self.platforms = platforms
+    }
 }
 
-public enum GitHubReleaseParser {
-    public static func parseLatestRelease(data: Data, checkedAt: Date = Date()) throws -> AppUpdateState? {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let model: GitHubReleaseAPIModel
+public enum DesktopUpdateManifestParser {
+    public static func parseLatestManifest(
+        data: Data,
+        manifestURL: URL,
+        platformKey: String = AppConstants.currentArchitecturePlatformKey,
+        checkedAt: Date = Date()
+    ) throws -> AppUpdateState {
+        let manifest: DesktopUpdateManifest
         do {
-            model = try decoder.decode(GitHubReleaseAPIModel.self, from: data)
+            manifest = try JSONDecoder().decode(DesktopUpdateManifest.self, from: data)
         } catch {
             throw AppUpdateClientError.decodingFailed(error.localizedDescription)
         }
 
-        if model.draft == true || model.prerelease == true {
-            return nil
+        guard let asset = manifest.platforms[platformKey] ?? manifest.platforms["darwin-universal"] else {
+            throw AppUpdateClientError.unsupportedPlatform(platformKey)
         }
 
-        let normalizedVersion = SemanticVersion(parsing: model.tag_name)?.normalizedString
-            ?? model.tag_name.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-        let selectedAsset = selectMacOSAsset(from: model.assets ?? [])
+        let trimmedVersion = manifest.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedVersion = SemanticVersion(parsing: trimmedVersion)?.normalizedString
+            ?? trimmedVersion.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        let trimmedDmgURL = manifest.dmg_url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let htmlURL = trimmedDmgURL.isEmpty
+            ? manifestURL.deletingLastPathComponent().absoluteString
+            : trimmedDmgURL
+        let assetName = URL(string: asset.url)?.lastPathComponent
+        let trimmedSig = asset.signature.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return AppUpdateState(
             latestVersion: normalizedVersion,
-            tagName: model.tag_name,
-            releaseName: (model.name?.isEmpty == false ? model.name! : model.tag_name),
-            releaseNotes: model.body ?? "",
-            htmlURL: model.html_url,
-            downloadURL: selectedAsset?.browser_download_url,
-            assetName: selectedAsset?.name,
-            assetSize: selectedAsset?.size,
+            tagName: trimmedVersion,
+            releaseName: "\(AppConstants.appName) \(normalizedVersion)",
+            releaseNotes: manifest.notes ?? "",
+            htmlURL: htmlURL,
+            downloadURL: asset.url.trimmingCharacters(in: .whitespacesAndNewlines),
+            assetName: assetName,
+            assetSize: nil,
+            pubDate: manifest.pub_date?.trimmingCharacters(in: .whitespacesAndNewlines),
+            signature: trimmedSig.isEmpty ? nil : trimmedSig,
+            isSameVersionRebuild: false,
             checkedAt: checkedAt
         )
     }
+}
 
-    private static func selectMacOSAsset(from assets: [GitHubReleaseAPIModel.Asset]) -> GitHubReleaseAPIModel.Asset? {
-        let validAssets = assets.filter { !$0.browser_download_url.isEmpty }
-        // Prefer .zip (supports seamless ditto extraction and in-place replacement), then .dmg
-        let zipAssets = validAssets.filter { $0.name.lowercased().hasSuffix(".zip") }
-        if let namedZip = zipAssets.first(where: { $0.name.localizedCaseInsensitiveContains("RepoShell") }) {
-            return namedZip
+public enum AppUpdateSignatureVerifier {
+    public static let signingDomainPrefix = "reposhell-ed25519-sha256-v1:"
+
+    public static func sha256Hex(fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
+            if chunk.isEmpty {
+                break
+            }
+            hasher.update(data: chunk)
         }
-        if let anyZip = zipAssets.first {
-            return anyZip
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func sha256Hex(data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func verify(
+        fileURL: URL,
+        signatureBase64: String,
+        publicKeyBase64: String
+    ) throws {
+        let hex = try sha256Hex(fileURL: fileURL)
+        try verify(sha256Hex: hex, signatureBase64: signatureBase64, publicKeyBase64: publicKeyBase64)
+    }
+
+    public static func verify(
+        data: Data,
+        signatureBase64: String,
+        publicKeyBase64: String
+    ) throws {
+        let hex = sha256Hex(data: data)
+        try verify(sha256Hex: hex, signatureBase64: signatureBase64, publicKeyBase64: publicKeyBase64)
+    }
+
+    private static func verify(
+        sha256Hex: String,
+        signatureBase64: String,
+        publicKeyBase64: String
+    ) throws {
+        let trimmedPubKey = publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPubKey.isEmpty,
+              let pubKeyData = Data(base64Encoded: trimmedPubKey),
+              pubKeyData.count == 32,
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: pubKeyData) else {
+            throw AppUpdateClientError.invalidPublicKey
         }
-        let dmgAssets = validAssets.filter { $0.name.lowercased().hasSuffix(".dmg") }
-        if let namedDmg = dmgAssets.first(where: { $0.name.localizedCaseInsensitiveContains("RepoShell") }) {
-            return namedDmg
+
+        let trimmedSig = signatureBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSig.isEmpty else {
+            throw AppUpdateClientError.missingSignature
         }
-        return dmgAssets.first
+        guard let sigData = Data(base64Encoded: trimmedSig), sigData.count == 64 else {
+            throw AppUpdateClientError.signatureVerificationFailed("Malformed signature encoding or length.")
+        }
+
+        let payload = Data("\(signingDomainPrefix)\(sha256Hex.lowercased())".utf8)
+        guard publicKey.isValidSignature(sigData, for: payload) else {
+            throw AppUpdateClientError.signatureVerificationFailed("Signature does not match downloaded archive.")
+        }
     }
 }
 
@@ -106,24 +198,23 @@ public struct AppUpdateClient: Sendable {
         self.loader = loader
     }
 
-    public func checkForUpdate(
-        repoSlug: String = AppConstants.githubRepoSlug,
+    public func fetchLatestManifest(
+        manifestURL: URL = AppConstants.updaterManifestURL,
+        platformKey: String = AppConstants.currentArchitecturePlatformKey,
         currentVersion: String = AppConstants.currentVersion
-    ) async throws -> AppUpdateCheckResult {
-        let trimmedSlug = repoSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-        let components = trimmedSlug.split(separator: "/")
-        guard components.count == 2,
-              !components[0].isEmpty,
-              !components[1].isEmpty,
-              let apiURL = URL(string: "https://api.github.com/repos/\(components[0])/\(components[1])/releases/latest") else {
-            throw AppUpdateClientError.invalidRepositorySlug(repoSlug)
+    ) async throws -> AppUpdateState? {
+        guard let scheme = manifestURL.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            throw AppUpdateClientError.invalidManifestURL(manifestURL.absoluteString)
         }
 
-        var request = URLRequest(url: apiURL)
+        var request = URLRequest(url: manifestURL)
         request.httpMethod = "GET"
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("\(AppConstants.appName)/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await loader(request)
@@ -132,22 +223,53 @@ public struct AppUpdateClient: Sendable {
         }
 
         if http.statusCode == 404 {
-            // No published release exists yet on GitHub
-            return .noPublishedRelease
+            return nil
         }
 
         guard (200...299).contains(http.statusCode) else {
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String ?? ""
-            throw AppUpdateClientError.httpError(statusCode: http.statusCode, message: msg)
+            let message = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw AppUpdateClientError.httpError(statusCode: http.statusCode, message: message)
         }
 
-        guard let latest = try GitHubReleaseParser.parseLatestRelease(data: data) else {
+        return try DesktopUpdateManifestParser.parseLatestManifest(
+            data: data,
+            manifestURL: manifestURL,
+            platformKey: platformKey
+        )
+    }
+
+    public func checkForUpdate(
+        manifestURL: URL = AppConstants.updaterManifestURL,
+        currentVersion: String = AppConstants.currentVersion,
+        currentBuildTimestampMs: Int64? = AppConstants.currentBuildTimestampMs,
+        platformKey: String = AppConstants.currentArchitecturePlatformKey
+    ) async throws -> AppUpdateCheckResult {
+        guard var latest = try await fetchLatestManifest(
+            manifestURL: manifestURL,
+            platformKey: platformKey,
+            currentVersion: currentVersion
+        ) else {
             return .noPublishedRelease
         }
 
-        if latest.isNewer(than: currentVersion) {
+        if SemanticVersion.isUpdateAvailable(latest: latest.latestVersion, current: currentVersion) {
+            latest.isSameVersionRebuild = false
             return .updateAvailable(latest)
         }
-        return .upToDate(currentVersion: currentVersion, latestVersion: latest.latestVersion)
+
+        if latest.isSameVersionNewerBuild(
+            than: currentVersion,
+            currentBuildTimestampMs: currentBuildTimestampMs
+        ) {
+            latest.isSameVersionRebuild = true
+            return .updateAvailable(latest)
+        }
+
+        return .upToDate(
+            currentVersion: currentVersion,
+            latestVersion: latest.latestVersion,
+            latestState: latest
+        )
     }
 }

@@ -16,7 +16,7 @@
 - **SVN 支持**：基于统一的 `VcsProvider` 抽象层提供 SVN 工作副本管理与常用版本控制窗口。
 - **Diff / Merge 与内置图片对比**：支持 20+ 主流外部 Diff/Merge 工具自动探测与调用、`Diff later` 对比，以及内置并排/叠加/分屏/差值图片对比窗口。
 - **认证与自包含 Git**：支持按仓库配置 HTTPS / SSH 认证与 macOS Keychain 存储，内置 `git-credential-reposhell` 与 `reposhell-askpass`；应用内嵌便携版 Git（亦可在设置中切换自定义外部 `git` / `svn` 路径）。
-- **应用内更新**：支持自动或手动检查 GitHub Releases 新版本并一键下载升级，提供中英文双语界面。
+- **应用内更新**：支持启动时自动检测自建服务器 `latest.json`（含同版本号新构建时间戳检测），通过 Ed25519 验签后一键下载、覆盖安装并自动重启；设置页也提供「强制覆盖重装」入口，界面支持中英文双语。
 
 详细架构与设计说明请参阅 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -93,6 +93,32 @@ xcodebuild -project RepoShell.xcodeproj -scheme RepoShell -configuration Debug -
 ```
 
 > **签名提示**：macOS 要求 Finder Sync 扩展必须签名且启用 App Sandbox，本地构建默认使用本机可用的 `Apple Development` 证书。若无证书用于本地调试，可在 `xcodebuild` 时追加 `CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE="Manual" DEVELOPMENT_TEAM=""` 使用 ad-hoc 签名。
+
+---
+
+## 自建服务器 DMG 发布与同版本自动更新
+
+项目已接入 `repo-shell` 子目录发布与自动更新闭环，默认发布到 Debian 服务器 `/home/leaf/public_download/repo-shell/darwin/`（对外地址 `https://leafserver.work:9443/downloads/repo-shell/darwin/`）：
+
+- `latest.json`
+- `repo-shell_darwin_universal.app.tar.gz`（Ed25519 签名校验）
+- `repo-shell_darwin_universal.app.tar.gz.sig`
+- `repo-shell_darwin_universal.dmg`
+
+```bash
+# 完整发布：编译签名 Universal 包 + 生成 latest.json + SSH 原子上传
+sh publish-desktop.sh        # 或 ./publish-desktop.sh
+
+# 同版本号重编覆盖发布：无需修改版本号，直接重跑即可（客户端依据构建时间戳识别）
+sh publish-desktop.sh
+
+# 分步执行（排查时使用）
+node scripts/publish-desktop.js build
+node scripts/publish-desktop.js manifest
+node scripts/publish-desktop.js upload
+```
+
+> **签名密钥说明**：构建依赖本地 Ed25519 私钥 `scripts/updater-private.key`（已加入 `.gitignore`，切勿提交到仓库），也可通过环境变量 `DESKTOP_SIGNING_PRIVATE_KEY` / `DESKTOP_SIGNING_PRIVATE_KEY_PASSWORD` 注入。新环境生成密钥请运行 `node scripts/generate-updater-key.js --write-config`。
 
 ---
 

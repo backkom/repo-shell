@@ -1,0 +1,13 @@
+{
+  "appSlug": "repo-shell",
+  "downloadBaseUrl": "https://leafserver.work:9443/downloads/repo-shell",
+  "remoteUploadDir": "/home/leaf/public_download/repo-shell",
+  "ssh": {
+    "lanSubnetPrefix": "192.168.50.",
+    "lanAlias": "toolkit",
+    "remoteAlias": "toolkit_remote"
+  },
+  "macos": {
+    "universal": true
+  }
+}
