@@ -11,6 +11,7 @@ final class RemoteSession: ObservableObject, Identifiable {
     let repoPath: String
     let vcsType: VcsType
     let sshRunner: SSHCommandRunner
+    let credentials: RemoteCredentialHandler
     let gitProvider: GitProvider
     let svnProvider: SvnProvider
 
@@ -29,7 +30,18 @@ final class RemoteSession: ObservableObject, Identifiable {
         self.vcsType = vcsType
         let runner = SSHCommandRunner(hostConfig: hostConfig)
         self.sshRunner = runner
-        self.gitProvider = GitProvider(backend: SSHGitExecutionBackend(hostConfig: hostConfig, runner: runner))
+        let credentials = AppContainer.shared.authManager.remoteCredentials(
+            host: hostConfig, vcs: vcsType, path: self.repoPath,
+            prompt: { request in
+                await AppContainer.shared.windowCoordinator.promptAskpass(request: request, remoteWorkspace: true)
+            },
+            saveFailed: {
+                AlertHelper.showInfo(L("Authentication succeeded", "认证成功"),
+                                     message: L("Could not save credentials to Keychain.", "无法将凭据保存到钥匙串。"))
+            }
+        )
+        self.credentials = credentials
+        self.gitProvider = GitProvider(backend: SSHGitExecutionBackend(hostConfig: hostConfig, runner: runner, credentials: credentials))
         self.svnProvider = SvnProvider(
             backend: SSHSvnExecutionBackend(hostConfig: hostConfig, runner: runner),
             preferencesProvider: preferencesProvider

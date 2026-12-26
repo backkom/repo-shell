@@ -39,6 +39,240 @@ final class SSHRemoteWorkspaceTests: XCTestCase {
         XCTAssertNotEqual(PathUtils.repoHash(for: remoteKeyA), PathUtils.repoHash(for: remoteKeyB))
     }
 
+    func testGitCredentialExchange() async throws {
+        let accepted = expectation(description: "Git approved the credential")
+        let handler = RemoteCredentialHandler { target, previous in
+            XCTAssertEqual(target.authority, "example.invalid:10000")
+            XCTAssertNil(previous)
+            return AskpassIPCResponse(approved: true, username: "leaf", secret: "test $'\\ token")
+        } accepted: { _, response in
+            XCTAssertEqual(response.username, "leaf")
+            accepted.fulfill()
+        }
+        let exchange = GitCredentialExchange(handler: handler, skipNative: false)
+        let helper = SSHCommandRunner.shellQuote(exchange.helper)
+        let script = """
+        exec 3<&0 </dev/null
+        export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+        credential() { git -c credential.helper= -c credential.helper=\(helper) credential "$1"; }
+        reply=$(printf 'protocol=https\\nhost=example.invalid:10000\\n\\n' | credential fill) || exit 1
+        printf '%s\\n' "$reply" | credential approve
+        """
+        let directory = try XCTUnwrap(tempRoot)
+        let runResult = try await exchange.run(previousFailures: [:], onOutputLine: nil) { input, callback in
+            try await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+                workingDirectory: directory, interactiveInput: input, onOutputLine: callback
+            )
+        }
+        XCTAssertEqual(runResult.output.exitCode, 0, runResult.output.stderrString)
+        XCTAssertFalse(runResult.hasRejections)
+        XCTAssertFalse(runResult.output.stderrString.contains(exchange.marker))
+        XCTAssertFalse(runResult.output.stderrString.contains("token"))
+        await fulfillment(of: [accepted], timeout: 2)
+    }
+
+    func testRemoteCredentialTargetNormalization() throws {
+        XCTAssertEqual(RemoteCredentialTarget(url: "https://Example.COM:443/a.git")?.authority, "example.com")
+        XCTAssertEqual(RemoteCredentialTarget(url: "http://Example.COM:80/a.git")?.authority, "example.com")
+        XCTAssertEqual(RemoteCredentialTarget(url: "svn://Example.COM:3690/trunk")?.authority, "example.com")
+        XCTAssertEqual(RemoteCredentialTarget(url: "https://Example.COM:10000/a.git")?.authority, "example.com:10000")
+        XCTAssertEqual(RemoteCredentialTarget(url: "https://[::1]:10000/a.git")?.authority, "[::1]:10000")
+        XCTAssertEqual(RemoteCredentialTarget(url: "https://[::1]:443/a.git")?.authority, "[::1]")
+        XCTAssertNil(RemoteCredentialTarget(url: "https://user:pass@example.com/a.git"))
+    }
+
+    func testRemoteCredentialScopeStoreIsolationAndOverrides() throws {
+        final class MemoryStore: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String: String] = [:]
+
+            var store: RemoteSecretStore {
+                RemoteSecretStore(
+                    read: { service, account in
+                        self.lock.withLock { self.values["\(service)|\(account)"] }
+                    },
+                    save: { secret, service, account in
+                        self.lock.withLock { self.values["\(service)|\(account)"] = secret }
+                        return true
+                    },
+                    delete: { service, account in
+                        self.lock.withLock { _ = self.values.removeValue(forKey: "\(service)|\(account)") }
+                    }
+                )
+            }
+        }
+
+        let memory = MemoryStore()
+        let host = SSHHostConfig(host: "111", user: "dev")
+        let sharedTarget = try XCTUnwrap(RemoteCredentialTarget(url: "https://leafserver.work:10000/team/repo-a.git"))
+        let explicitAliceTarget = try XCTUnwrap(RemoteCredentialTarget(url: "https://alice@leafserver.work:10000/team/repo-a.git"))
+
+        let repoA = RemoteCredentialScope(host: host, vcs: .git, path: "/work/repo-a/", target: sharedTarget, store: memory.store)
+        let repoB = RemoteCredentialScope(host: host, vcs: .git, path: "/work/repo-b", target: sharedTarget, store: memory.store)
+        let repoAAlice = RemoteCredentialScope(host: host, vcs: .git, path: "/work/repo-a", target: explicitAliceTarget, store: memory.store)
+
+        XCTAssertTrue(repoAAlice.save(AskpassIPCResponse(approved: true, username: "alice", secret: "alice-tok", saveToKeychain: true, shareAcrossRepositories: true)))
+        XCTAssertTrue(repoA.save(AskpassIPCResponse(approved: true, username: "bob", secret: "bob-tok", saveToKeychain: true, shareAcrossRepositories: true)))
+
+        // Shared default is bob across both repos, while explicit alice@ URL still resolves alice's token
+        XCTAssertEqual(repoB.saved()?.username, "bob")
+        XCTAssertEqual(repoB.saved()?.secret, "bob-tok")
+        XCTAssertEqual(repoAAlice.saved()?.username, "alice")
+        XCTAssertEqual(repoAAlice.saved()?.secret, "alice-tok")
+
+        // Repo-specific override on repoA does not affect repoB
+        XCTAssertTrue(repoA.save(AskpassIPCResponse(approved: true, username: "repo-user", secret: "repo-tok", saveToKeychain: true, shareAcrossRepositories: false)))
+        XCTAssertEqual(repoA.saved()?.username, "repo-user")
+        XCTAssertEqual(repoA.saved()?.secret, "repo-tok")
+        XCTAssertEqual(repoB.saved()?.username, "bob")
+
+        // Re-saving a shared credential on repoA clears its stale repo-specific override
+        XCTAssertTrue(repoA.save(AskpassIPCResponse(approved: true, username: "carol", secret: "carol-tok", saveToKeychain: true, shareAcrossRepositories: true)))
+        XCTAssertEqual(repoA.saved()?.username, "carol")
+        XCTAssertEqual(repoA.saved()?.secret, "carol-tok")
+        XCTAssertEqual(repoB.saved()?.username, "carol")
+    }
+
+    func testGitCredentialExchangeRejectRetryAndCancel() async throws {
+        let directory = try XCTUnwrap(tempRoot)
+
+        // 1. Helper-supplied credential rejected -> rejectedHelperCredentials populated
+        let helperRejectHandler = RemoteCredentialHandler { _, _ in
+            AskpassIPCResponse(approved: true, username: "leaf", secret: "wrong-secret")
+        } accepted: { _, _ in
+            XCTFail("Rejected credential must not call accepted")
+        }
+        let helperRejectExchange = GitCredentialExchange(handler: helperRejectHandler, skipNative: true)
+        let helperRejectQuoted = SSHCommandRunner.shellQuote(helperRejectExchange.helper)
+        let helperRejectScript = """
+        exec 3<&0 </dev/null
+        export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+        credential() { git -c credential.helper= -c credential.helper=\(helperRejectQuoted) credential "$1"; }
+        reply=$(printf 'protocol=https\\nhost=example.invalid:443\\n\\n' | credential fill) || exit 1
+        printf '%s\\n' "$reply" | credential reject
+        exit 128
+        """
+        let helperRejectResult = try await helperRejectExchange.run(previousFailures: [:], onOutputLine: nil) { input, callback in
+            try await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", helperRejectScript],
+                workingDirectory: directory, interactiveInput: input, onOutputLine: callback
+            )
+        }
+        XCTAssertEqual(helperRejectResult.output.exitCode, 128)
+        XCTAssertEqual(helperRejectResult.rejectedHelperCredentials, ["https://example.invalid": "leaf"])
+        XCTAssertTrue(helperRejectResult.rejectedNativeTargets.isEmpty)
+
+        // 2. Native-only rejection (no prior helper fill) -> rejectedNativeTargets populated
+        let nativeRejectExchange = GitCredentialExchange(handler: helperRejectHandler, skipNative: false)
+        let nativeRejectQuoted = SSHCommandRunner.shellQuote(nativeRejectExchange.helper)
+        let nativeRejectScript = """
+        exec 3<&0 </dev/null
+        export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+        credential() { git -c credential.helper= -c credential.helper=\(nativeRejectQuoted) credential "$1"; }
+        printf 'protocol=https\\nhost=example.invalid:10000\\nusername=stale\\npassword=old\\n\\n' | credential reject
+        exit 128
+        """
+        let nativeRejectResult = try await nativeRejectExchange.run(previousFailures: [:], onOutputLine: nil) { input, callback in
+            try await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", nativeRejectScript],
+                workingDirectory: directory, interactiveInput: input, onOutputLine: callback
+            )
+        }
+        XCTAssertTrue(nativeRejectResult.rejectedHelperCredentials.isEmpty)
+        XCTAssertEqual(nativeRejectResult.rejectedNativeTargets, ["https://example.invalid:10000"])
+
+        // 3. User cancellation throws VcsError.cancelled promptly
+        let cancelHandler = RemoteCredentialHandler { _, _ in
+            AskpassIPCResponse(approved: false)
+        } accepted: { _, _ in }
+        let cancelExchange = GitCredentialExchange(handler: cancelHandler, skipNative: true)
+        let cancelQuoted = SSHCommandRunner.shellQuote(cancelExchange.helper)
+        let cancelScript = """
+        exec 3<&0 </dev/null
+        export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+        credential() { git -c credential.helper= -c credential.helper=\(cancelQuoted) credential "$1"; }
+        printf 'protocol=https\\nhost=example.invalid:10000\\n\\n' | credential fill >/dev/null
+        """
+        do {
+            _ = try await cancelExchange.run(previousFailures: [:], onOutputLine: nil) { input, callback in
+                try await ProcessRunner.run(
+                    executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", cancelScript],
+                    workingDirectory: directory, interactiveInput: input, onOutputLine: callback
+                )
+            }
+            XCTFail("Expected VcsError.cancelled")
+        } catch VcsError.cancelled {
+            // Expected
+        }
+
+        // 4. gitCommandNeedsRemoteCredentials parsing
+        XCTAssertTrue(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["-c", "core.quotepath=false", "push", "origin", "main"]))
+        XCTAssertTrue(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["-C", "/tmp/repo", "--no-optional-locks", "fetch"]))
+        XCTAssertTrue(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["pull"]))
+        XCTAssertTrue(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["clone", "https://example.com/a.git"]))
+        XCTAssertTrue(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["ls-remote", "origin"]))
+        XCTAssertTrue(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["submodule", "add", "https://example.com/sub.git"]))
+        XCTAssertTrue(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["submodule", "update", "--init"]))
+        XCTAssertFalse(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["-c", "core.quotepath=false", "status"]))
+        XCTAssertFalse(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["commit", "-m", "msg"]))
+        XCTAssertFalse(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["diff", "--cached"]))
+        XCTAssertFalse(SSHGitExecutionBackend.gitCommandNeedsRemoteCredentials(["submodule", "status"]))
+    }
+
+    func testSSHSvnTempFilePasswordSeparationAndRedaction() async throws {
+        let redacted = SvnAuthOverrides.commandDisplay(["svn", "commit", "--username", "leaf", "--password", "pass with space '$", "--non-interactive"])
+        XCTAssertEqual(redacted, "svn commit --username leaf --password ****** --non-interactive")
+
+        XCTAssertEqual(SSHSvnExecutionBackend.tempFileReadCommand(messageByteCount: 0, hasPassword: true), ": > \"$TMPFILE\"")
+        XCTAssertEqual(SSHSvnExecutionBackend.tempFileReadCommand(messageByteCount: 12, hasPassword: true), "dd bs=1 count=12 2>/dev/null > \"$TMPFILE\"")
+        XCTAssertEqual(SSHSvnExecutionBackend.tempFileReadCommand(messageByteCount: 12, hasPassword: false), "cat > \"$TMPFILE\"")
+
+        let message = "第一行\nsecond line '$quote'\n"
+        let password = "pass with space '$secret\n"
+        let msgData = Data(message.utf8)
+        let pwdData = Data(password.utf8)
+        let msgOut = tempRoot.appendingPathComponent("msg-out.txt")
+        let pwdOut = tempRoot.appendingPathComponent("pwd-out.txt")
+        let readCmd = SSHSvnExecutionBackend.tempFileReadCommand(messageByteCount: msgData.count, hasPassword: true)
+        let script = """
+        TMPFILE=\(SSHCommandRunner.shellQuote(msgOut.path))
+        \(readCmd) && cat > \(SSHCommandRunner.shellQuote(pwdOut.path))
+        """
+        let result = try await ProcessRunner.run(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", script],
+            workingDirectory: tempRoot,
+            standardInputData: msgData + pwdData
+        )
+        XCTAssertEqual(result.exitCode, 0, result.stderrString)
+        XCTAssertEqual(try String(contentsOf: msgOut, encoding: .utf8), message)
+        XCTAssertEqual(try String(contentsOf: pwdOut, encoding: .utf8), password)
+    }
+
+    func testRemoteCredentialScopes() throws {
+        let target = try XCTUnwrap(RemoteCredentialTarget(url: "https://leaf@Example.invalid:10000/team/a.git"))
+        func scope(_ host: String, _ path: String, _ vcs: VcsType, _ server: RemoteCredentialTarget) -> RemoteCredentialScope {
+            RemoteCredentialScope(host: SSHHostConfig(host: host), vcs: vcs, path: path, target: server)
+        }
+        let first = scope("a", "/one", .git, target)
+        let other = scope("a", "/two", .git, target)
+        XCTAssertEqual(first.server, other.server)
+        XCTAssertNotEqual(first.repository, other.repository)
+        XCTAssertNotEqual(first.server, scope("b", "/one", .git, target).server)
+        XCTAssertNotEqual(first.server, scope("a", "/one", .svn, target).server)
+        let port = try XCTUnwrap(RemoteCredentialTarget(url: "https://example.invalid:10001"))
+        XCTAssertNotEqual(first.server, scope("a", "/one", .git, port).server)
+        XCTAssertEqual(first.username, "leaf")
+    }
+
+    func testSSHPasswordInput() throws {
+        var args = ["update", "--password", "first second '$", "--non-interactive"]
+        let input = try SSHSvnExecutionBackend.takePassword(from: &args)
+        XCTAssertEqual(input, Data("first second '$\n".utf8))
+        XCTAssertEqual(args, ["update", "--password-from-stdin", "--non-interactive", "--no-auth-cache"])
+    }
+
     func testHostConfigAndCodableIsolation() throws {
         let parsed = SSHHostConfig(host: "alice@mac-mini.local:2222")
         XCTAssertEqual(parsed.user, "alice")

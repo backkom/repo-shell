@@ -107,6 +107,7 @@ public enum ProcessRunner {
         workingDirectory: URL? = nil,
         environment: [String: String]? = nil,
         standardInputData: Data? = nil,
+        interactiveInput: Pipe? = nil,
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> ProcessOutput {
         try Task.checkCancellation()
@@ -133,7 +134,10 @@ public enum ProcessRunner {
         process.standardError = stderrPipe
 
         let stdinPipe: Pipe?
-        if standardInputData != nil {
+        if let interactiveInput {
+            process.standardInput = interactiveInput
+            stdinPipe = nil
+        } else if standardInputData != nil {
             let pipe = Pipe()
             process.standardInput = pipe
             stdinPipe = pipe

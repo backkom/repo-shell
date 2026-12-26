@@ -492,6 +492,14 @@ public struct SvnAuthOverrides: Sendable {
         return args
     }
 
+    static func commandDisplay(_ arguments: [String]) -> String {
+        var safe = arguments
+        for index in arguments.indices where arguments[index] == "--password" && index + 1 < arguments.count {
+            safe[index + 1] = "******"
+        }
+        return safe.joined(separator: " ")
+    }
+
     public static func redactPassword(in commandLine: String) -> String {
         let pattern = #"(--password\s+)(\S+)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return commandLine }

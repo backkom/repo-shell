@@ -7,6 +7,7 @@ import RepoShellServices
 @MainActor
 final class WindowCoordinator {
     private var controllers: [String: HostedWindowController] = [:]
+    private var activeAskpassFinishers: [String: (AskpassIPCResponse) -> Void] = [:]
 
     func openMainWindow(selectedTab: MainTab = .repositories) {
         let key = "main-window"
@@ -1762,31 +1763,48 @@ final class WindowCoordinator {
         model.start()
     }
 
-    func promptAskpass(request: AskpassIPCRequest) async -> AskpassIPCResponse {
-        await withCheckedContinuation { continuation in
-            let key = "askpass-\(request.requestId.uuidString)"
-            var completed = false
-            let finish: (AskpassIPCResponse) -> Void = { [weak self] resp in
-                guard !completed else { return }
-                completed = true
-                self?.controllers[key]?.close()
-                continuation.resume(returning: resp)
-            }
-
-            let view = AskpassPromptView(request: request, onComplete: finish)
-            let ctrl = HostedWindowController(
-                title: L("Authentication", "身份验证"),
-                size: NSSize(width: 440, height: 240),
-                rootView: view
-            ) { [weak self] in
-                self?.controllers.removeValue(forKey: key)
-                if !completed {
+    func promptAskpass(request: AskpassIPCRequest, remoteWorkspace: Bool = false) async -> AskpassIPCResponse {
+        if Task.isCancelled {
+            return AskpassIPCResponse(approved: false)
+        }
+        let key = "askpass-\(request.requestId.uuidString)"
+        let size = remoteWorkspace
+            ? NSSize(width: 500, height: request.isRetry == true ? 355 : 330)
+            : NSSize(width: 440, height: 240)
+        let cancelBox = AskpassCancelBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                var completed = false
+                let finish: (AskpassIPCResponse) -> Void = { [weak self] resp in
+                    guard !completed else { return }
                     completed = true
-                    continuation.resume(returning: AskpassIPCResponse(approved: false))
+                    self?.activeAskpassFinishers.removeValue(forKey: key)
+                    let ctrl = self?.controllers.removeValue(forKey: key)
+                    ctrl?.close()
+                    continuation.resume(returning: resp)
+                }
+
+                self.activeAskpassFinishers[key] = finish
+                let view = AskpassPromptView(request: request, remoteWorkspace: remoteWorkspace, onComplete: finish)
+                let ctrl = HostedWindowController(
+                    title: L("Authentication", "身份验证"),
+                    size: size,
+                    rootView: view
+                ) { [weak self] in
+                    self?.controllers.removeValue(forKey: key)
+                    self?.activeAskpassFinishers.removeValue(forKey: key)?(AskpassIPCResponse(approved: false))
+                }
+                self.controllers[key] = ctrl
+                ctrl.showAndFocus()
+
+                cancelBox.setAction { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.activeAskpassFinishers.removeValue(forKey: key)?(AskpassIPCResponse(approved: false))
+                    }
                 }
             }
-            controllers[key] = ctrl
-            ctrl.showAndFocus()
+        } onCancel: {
+            cancelBox.cancel()
         }
     }
 
@@ -1810,5 +1828,33 @@ final class WindowCoordinator {
             return .svn
         }
         return .git
+    }
+}
+
+private final class AskpassCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var action: (@Sendable () -> Void)?
+
+    func setAction(_ action: @escaping @Sendable () -> Void) {
+        let shouldRunNow = lock.withLock { () -> Bool in
+            if cancelled { return true }
+            self.action = action
+            return false
+        }
+        if shouldRunNow {
+            action()
+        }
+    }
+
+    func cancel() {
+        let pending = lock.withLock { () -> (@Sendable () -> Void)? in
+            if cancelled { return nil }
+            cancelled = true
+            let act = action
+            action = nil
+            return act
+        }
+        pending?()
     }
 }

@@ -275,12 +275,18 @@ final class AppContainer: ObservableObject {
         }()
 
         let env = remoteSession != nil ? [:] : authManager.svnEnvironment(for: credentialRepoPath)
-        var auth = authManager.svnAuthOverrides(for: credentialRepoPath, targetURL: effectiveURL)
+        var auth = remoteSession == nil
+            ? authManager.svnAuthOverrides(for: credentialRepoPath, targetURL: effectiveURL)
+            : SvnAuthOverrides()
+        var remoteLogin: (RemoteCredentialTarget, AskpassIPCResponse)?
 
         var attempts = 0
         while true {
             do {
                 let value = try await operation(env, auth)
+                if let (target, response) = remoteLogin {
+                    await remoteSession?.credentials.accepted(target, response)
+                }
                 remoteSession?.markConnected()
                 return value
             } catch let error as VcsError {
@@ -288,7 +294,7 @@ final class AppContainer: ObservableObject {
                     throw error
                 }
                 attempts += 1
-                if attempts > 4 {
+                if attempts > 5 {
                     throw error
                 }
                 switch SvnErrorClassifier.classify(stderr: stderr, stdout: stdout) {
@@ -312,6 +318,34 @@ final class AppContainer: ObservableObject {
                     }
 
                 case .authenticationRequired(let realm, let detail):
+                    if let remoteSession {
+                        let realmTarget = realm?
+                            .components(separatedBy: .whitespaces)
+                            .first
+                            .flatMap(RemoteCredentialTarget.init(url:))
+                        let effectiveTarget = effectiveURL.flatMap(RemoteCredentialTarget.init(url:))
+                        let resolvedTarget: RemoteCredentialTarget
+                        if var r = realmTarget {
+                            if let e = effectiveTarget,
+                               r.scheme == e.scheme,
+                               r.authority == e.authority,
+                               r.username.isEmpty,
+                               !e.username.isEmpty {
+                                r.username = e.username
+                            }
+                            resolvedTarget = r
+                        } else if let e = effectiveTarget {
+                            resolvedTarget = e
+                        } else {
+                            throw error
+                        }
+                        let response = try await remoteSession.credentials.request(resolvedTarget, remoteLogin?.1.username)
+                        remoteLogin = (resolvedTarget, response)
+                        auth.username = response.username
+                        auth.password = response.secret
+                        auth.forceNoAuthCache = true
+                        continue
+                    }
                     let host = SvnErrorClassifier.extractHost(from: detail)
                         ?? effectiveURL.flatMap { URL(string: $0)?.host }
                         ?? ""

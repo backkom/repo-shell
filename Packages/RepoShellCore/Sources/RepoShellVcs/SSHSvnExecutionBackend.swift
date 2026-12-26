@@ -35,14 +35,40 @@ public final class SSHSvnExecutionBackend: SvnExecutionBackend, @unchecked Senda
         standardInput: Data? = nil,
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> ProcessOutput {
-        try await runner.runExecutable(
+        var args = arguments
+        let password = try Self.takePassword(from: &args)
+        guard standardInput == nil || password == nil else {
+            throw VcsError.invalidState("SVN stdin is already in use")
+        }
+        return try await runner.runExecutable(
             toolName,
-            arguments: arguments,
+            arguments: args,
             workingDirectory: workingDirectory,
             environment: environment,
-            standardInput: standardInput,
+            standardInput: password ?? standardInput,
             onOutputLine: onOutputLine
         )
+    }
+
+    static func takePassword(from args: inout [String]) throws -> Data? {
+        guard let index = args.firstIndex(of: "--password"), index + 1 < args.count else { return nil }
+        let password = args[index + 1]
+        guard !password.contains(where: { $0.isNewline || $0 == "\0" }) else {
+            throw VcsError.invalidState("Invalid SVN password")
+        }
+        args.replaceSubrange(index...index + 1, with: ["--password-from-stdin"])
+        if !args.contains("--no-auth-cache") { args.append("--no-auth-cache") }
+        return Data((password + "\n").utf8)
+    }
+
+    static func tempFileReadCommand(messageByteCount: Int, hasPassword: Bool) -> String {
+        if !hasPassword {
+            return "cat > \"$TMPFILE\""
+        }
+        if messageByteCount == 0 {
+            return ": > \"$TMPFILE\""
+        }
+        return "dd bs=1 count=\(messageByteCount) 2>/dev/null > \"$TMPFILE\""
     }
 
     public func runToolWithTempFileArgument(
@@ -55,6 +81,8 @@ public final class SSHSvnExecutionBackend: SvnExecutionBackend, @unchecked Senda
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> ProcessOutput {
         try Task.checkCancellation()
+        var after = argumentsAfterFile
+        let password = try Self.takePassword(from: &after)
         var parts: [String] = [SSHCommandRunner.remotePathPrefix]
         if let rawWD = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawWD.isEmpty {
@@ -69,23 +97,26 @@ public final class SSHSvnExecutionBackend: SvnExecutionBackend, @unchecked Senda
         }
 
         let beforeTokens = ([toolName] + argumentsBeforeFile).map { SSHCommandRunner.shellQuote($0) }.joined(separator: " ")
-        let afterTokens = argumentsAfterFile.map { SSHCommandRunner.shellQuote($0) }.joined(separator: " ")
+        let afterTokens = after.map { SSHCommandRunner.shellQuote($0) }.joined(separator: " ")
         let cmdLine = afterTokens.isEmpty
             ? "env \(envTokens.joined(separator: " ")) \(beforeTokens) \"$TMPFILE\""
             : "env \(envTokens.joined(separator: " ")) \(beforeTokens) \"$TMPFILE\" \(afterTokens)"
 
         let setupBlock = parts.joined(separator: " && ")
+        // Only the message goes to disk. The final line stays on stdin for svn.
+        let message = Data(fileContent.utf8)
+        let readMessage = Self.tempFileReadCommand(messageByteCount: message.count, hasPassword: password != nil)
         let script = """
         \(setupBlock) && \
         TMPFILE=$(mktemp /tmp/rs-svn-arg.XXXXXX) && \
         trap 'rm -f "$TMPFILE"' EXIT && \
-        cat > "$TMPFILE" && \
+        \(readMessage) && \
         \(cmdLine)
         """
 
         return try await runner.runRawScript(
             script,
-            standardInput: Data(fileContent.utf8),
+            standardInput: message + (password ?? Data()),
             onOutputLine: onOutputLine
         )
     }

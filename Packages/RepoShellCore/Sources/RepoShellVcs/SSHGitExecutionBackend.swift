@@ -6,10 +6,37 @@ public final class SSHGitExecutionBackend: GitExecutionBackend, @unchecked Senda
 
     public let hostConfig: SSHHostConfig
     private let runner: SSHCommandRunner
+    private let credentials: RemoteCredentialHandler?
 
-    public init(hostConfig: SSHHostConfig, runner: SSHCommandRunner? = nil) {
+    public init(hostConfig: SSHHostConfig, runner: SSHCommandRunner? = nil, credentials: RemoteCredentialHandler? = nil) {
         self.hostConfig = hostConfig
         self.runner = runner ?? SSHCommandRunner(hostConfig: hostConfig)
+        self.credentials = credentials
+    }
+
+    static func gitCommandNeedsRemoteCredentials(_ arguments: [String]) -> Bool {
+        var i = 0
+        while i < arguments.count {
+            let arg = arguments[i]
+            if arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+                i += 2
+                continue
+            }
+            if arg == "--" {
+                i += 1
+                break
+            }
+            if arg.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            break
+        }
+        guard i < arguments.count else { return false }
+        let cmd = arguments[i]
+        let subcmd = i + 1 < arguments.count ? arguments[i + 1] : nil
+        return ["fetch", "pull", "push", "clone", "ls-remote"].contains(cmd)
+            || (cmd == "submodule" && (subcmd == "add" || subcmd == "update"))
     }
 
     public func runGit(
@@ -21,6 +48,39 @@ public final class SSHGitExecutionBackend: GitExecutionBackend, @unchecked Senda
     ) async throws -> ProcessOutput {
         var env = extraEnv
         env["GIT_TERMINAL_PROMPT"] = "0"
+        if let credentials, standardInput == nil, Self.gitCommandNeedsRemoteCredentials(arguments) {
+            var rejected: [String: String] = [:]
+            var skipNative = false
+            var retriedControlSocket = false
+            var attempt = 0
+            let maxAttempts = 4
+            while attempt < maxAttempts {
+                let exchange = GitCredentialExchange(handler: credentials, skipNative: skipNative)
+                let options = ["-c", "credential.helper=", "-c", "credential.helper=\(exchange.helper)",
+                               "-c", "fetch.parallel=1", "-c", "submodule.fetchJobs=1"]
+                let script = SSHCommandRunner.buildCommandScript(
+                    executable: "git", arguments: options + arguments,
+                    workingDirectory: repoPath, environment: env
+                ) + " 3<&0 </dev/null"
+                let outcome = try await exchange.run(previousFailures: rejected, onOutputLine: onOutputLine) { input, callback in
+                    try await self.runner.runRawScript(script, interactiveInput: input, onOutputLine: callback)
+                }
+                if outcome.output.exitCode == 255
+                    && !retriedControlSocket
+                    && runner.shouldRetryStaleControlSocket(stderr: outcome.output.stderrString) {
+                    retriedControlSocket = true
+                    continue
+                }
+                guard outcome.output.exitCode != 0, outcome.hasRejections, attempt < maxAttempts - 1 else {
+                    return outcome.output
+                }
+                for (key, username) in outcome.rejectedHelperCredentials {
+                    rejected[key] = username
+                }
+                skipNative = true
+                attempt += 1
+            }
+        }
         return try await runner.runExecutable(
             "git",
             arguments: arguments,

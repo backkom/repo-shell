@@ -286,4 +286,38 @@ final class GitProviderIntegrationTests: XCTestCase {
         let latestLog = try await provider.log(repoPath: repo.path, query: VcsLogQuery(limit: 1))
         XCTAssertEqual(latestLog.first?.subject, "a and c (msg edited)")
     }
+
+    func testCommitAlreadyStagedFileInsideGitignoredDirectory() async throws {
+        let repo = tempRoot.appendingPathComponent("staged-ignored-repo", isDirectory: true)
+        _ = try await provider.initRepository(at: repo.path, bare: false)
+        try await configureUser(at: repo.path)
+
+        let gitignore = repo.appendingPathComponent(".gitignore")
+        let tracked = repo.appendingPathComponent("tracked.txt")
+        try "dist/\n".write(to: gitignore, atomically: true, encoding: .utf8)
+        try "v1\n".write(to: tracked, atomically: true, encoding: .utf8)
+        _ = try await provider.commit(repoPath: repo.path, options: VcsCommitOptions(message: "init", paths: [gitignore.path, tracked.path]))
+
+        let distDir = repo.appendingPathComponent("dist", isDirectory: true)
+        try FileManager.default.createDirectory(at: distDir, withIntermediateDirectories: true)
+        let vsix = distDir.appendingPathComponent("pkg.vsix")
+        try "artifact".write(to: vsix, atomically: true, encoding: .utf8)
+        _ = try await provider.runGit(repoPath: repo.path, arguments: ["add", "-f", "dist/pkg.vsix"])
+
+        try "v2\n".write(to: tracked, atomically: true, encoding: .utf8)
+        let untracked = repo.appendingPathComponent("src.txt")
+        try "new source\n".write(to: untracked, atomically: true, encoding: .utf8)
+
+        _ = try await provider.commit(
+            repoPath: repo.path,
+            options: VcsCommitOptions(message: "with staged ignored artifact", paths: [vsix.path, tracked.path, untracked.path])
+        )
+
+        let showOut = try await provider.runGit(repoPath: repo.path, arguments: ["show", "--name-only", "--pretty=format:", "HEAD"])
+        let committedFiles = Set(showOut.stdoutString.split(separator: "\n").map(String.init))
+        XCTAssertEqual(committedFiles, ["dist/pkg.vsix", "tracked.txt", "src.txt"])
+
+        let finalStatus = try await provider.status(repoPath: repo.path)
+        XCTAssertTrue(finalStatus.items.isEmpty)
+    }
 }

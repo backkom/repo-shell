@@ -300,8 +300,28 @@ public final class GitProvider: VcsProvider, @unchecked Sendable {
             )
         }
         if options.stageSelectedPaths && !rels.isEmpty {
-            // Stage additions/modifications/deletions for selected paths (`git add -A -- <paths>`)
-            _ = try await runGit(repoPath: repoPath, arguments: ["add", "-A", "--"] + rels)
+            let lsFiles = try await runGit(
+                repoPath: repoPath,
+                arguments: ["ls-files", "-z", "--"] + rels,
+                checkExitCode: false
+            )
+            let trackedSet = Set(
+                lsFiles.stdoutData
+                    .split(separator: 0)
+                    .compactMap { String(data: Data($0), encoding: .utf8) }
+                    .filter { !$0.isEmpty }
+            )
+            let trackedRels = rels.filter { trackedSet.contains($0) }
+            let untrackedRels = rels.filter { !trackedSet.contains($0) }
+
+            if !trackedRels.isEmpty {
+                // Stage modifications/deletions for already-tracked or staged files without failing on .gitignore.
+                _ = try await runGit(repoPath: repoPath, arguments: ["add", "-u", "--"] + trackedRels)
+            }
+            if !untrackedRels.isEmpty {
+                // Stage genuinely untracked files while continuing to honor .gitignore.
+                _ = try await runGit(repoPath: repoPath, arguments: ["add", "-A", "--"] + untrackedRels)
+            }
         }
         var args = ["commit", "-m", options.message]
         if options.amend { args.append("--amend") }

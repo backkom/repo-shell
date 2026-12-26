@@ -136,9 +136,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         }
         after.append(contentsOf: auth.cliArguments)
 
-        let safeArgs = before + ["<file>"] + after
-        let rawDisplay = (["svn"] + safeArgs).joined(separator: " ")
-        let safeDisplay = SvnAuthOverrides.redactPassword(in: rawDisplay)
+        let safeDisplay = SvnAuthOverrides.commandDisplay(["svn"] + before + ["<file>"] + after)
 
         return try await executeWithNetworkRetries(
             safeDisplay: safeDisplay,
@@ -194,8 +192,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         }
         args.append(contentsOf: auth.cliArguments)
 
-        let rawDisplay = ([toolName] + args).joined(separator: " ")
-        let safeDisplay = SvnAuthOverrides.redactPassword(in: rawDisplay)
+        let safeDisplay = SvnAuthOverrides.commandDisplay([toolName] + args)
 
         return try await executeWithNetworkRetries(
             safeDisplay: safeDisplay,
@@ -282,7 +279,7 @@ public final class SvnProvider: VcsProvider, @unchecked Sendable {
         }
         args.append(contentsOf: auth.cliArguments)
 
-        let safeDisplay = SvnAuthOverrides.redactPassword(in: (["svn"] + args).joined(separator: " "))
+        let safeDisplay = SvnAuthOverrides.commandDisplay(["svn"] + args)
         let out = try await backend.runSvnRawToFile(
             arguments: args,
             workingDirectory: normalizedWorkingDirectory(workingDirectory),

@@ -76,28 +76,51 @@ struct AuthenticationConfigView: View {
 
 struct AskpassPromptView: View {
     let request: AskpassIPCRequest
+    let remoteWorkspace: Bool
     let onComplete: (AskpassIPCResponse) -> Void
 
     @State private var username: String
     @State private var secret: String = ""
     @State private var saveToKeychain: Bool = true
+    @State private var shareAcrossRepositories = true
 
-    init(request: AskpassIPCRequest, onComplete: @escaping (AskpassIPCResponse) -> Void) {
+    init(request: AskpassIPCRequest, remoteWorkspace: Bool, onComplete: @escaping (AskpassIPCResponse) -> Void) {
         self.request = request
+        self.remoteWorkspace = remoteWorkspace
         self.onComplete = onComplete
         _username = State(initialValue: request.defaultUsername)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(request.prompt)
-                .font(.headline)
-                .lineLimit(3)
+        let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 12) {
+            if remoteWorkspace {
+                Text(L("Remote Computer:", "远程电脑：") + " " + request.prompt)
+                    .font(.headline)
+                    .lineLimit(2)
+            } else {
+                Text(request.prompt)
+                    .font(.headline)
+                    .lineLimit(3)
+            }
 
             if !request.remoteHost.isEmpty {
-                Text("\(request.protocolName)://\(request.remoteHost)")
-                    .font(.caption)
+                Text(remoteWorkspace
+                     ? L("Server:", "服务器：") + " \(request.protocolName)://\(request.remoteHost)"
+                     : "\(request.protocolName)://\(request.remoteHost)")
+                    .font(remoteWorkspace ? .body : .caption)
                     .foregroundColor(.secondary)
+            }
+            if remoteWorkspace {
+                Text(request.repoPath)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .font(.caption)
+                if request.isRetry == true {
+                    Text(L("Authentication failed. Please re-enter your username and password/token.", "认证失败，请重新输入用户名和密码或令牌。"))
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
             }
 
             if request.kind == .hostTrust {
@@ -116,6 +139,10 @@ struct AskpassPromptView: View {
                     .textFieldStyle(.roundedBorder)
                 }
                 Toggle(L("Save in macOS Keychain", "保存到 macOS 钥匙串"), isOn: $saveToKeychain)
+                if remoteWorkspace {
+                    Toggle(L("Use for other repositories on this server", "对这台远程电脑上同一服务器的其他仓库使用此账号"), isOn: $shareAcrossRepositories)
+                        .disabled(!saveToKeychain)
+                }
             }
 
             Spacer()
@@ -128,13 +155,15 @@ struct AskpassPromptView: View {
                 Button(request.kind == .hostTrust ? L("Trust & Continue", "信任并继续") : L("OK", "确定")) {
                     onComplete(AskpassIPCResponse(
                         approved: true,
-                        username: username,
+                        username: remoteWorkspace ? trimmedUsername : username,
                         secret: secret,
-                        saveToKeychain: saveToKeychain
+                        saveToKeychain: saveToKeychain,
+                        shareAcrossRepositories: remoteWorkspace ? shareAcrossRepositories : nil
                     ))
                 }
                 .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(remoteWorkspace && (trimmedUsername.isEmpty || secret.isEmpty))
+                .keyboardShortcut(remoteWorkspace ? .defaultAction : KeyboardShortcut(.return, modifiers: .command))
             }
         }
         .padding(20)

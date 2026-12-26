@@ -17,6 +17,7 @@ public struct AskpassIPCRequest: Codable, Sendable {
     public var remoteHost: String
     public var protocolName: String
     public var defaultUsername: String
+    public var isRetry: Bool?
 
     public init(
         requestId: UUID = UUID(),
@@ -25,7 +26,8 @@ public struct AskpassIPCRequest: Codable, Sendable {
         repoPath: String,
         remoteHost: String = "",
         protocolName: String = "",
-        defaultUsername: String = ""
+        defaultUsername: String = "",
+        isRetry: Bool? = nil
     ) {
         self.requestId = requestId
         self.kind = kind
@@ -34,6 +36,7 @@ public struct AskpassIPCRequest: Codable, Sendable {
         self.remoteHost = remoteHost
         self.protocolName = protocolName
         self.defaultUsername = defaultUsername
+        self.isRetry = isRetry
     }
 }
 
@@ -42,17 +45,20 @@ public struct AskpassIPCResponse: Codable, Sendable {
     public var username: String
     public var secret: String
     public var saveToKeychain: Bool
+    public var shareAcrossRepositories: Bool?
 
     public init(
         approved: Bool,
         username: String = "",
         secret: String = "",
-        saveToKeychain: Bool = false
+        saveToKeychain: Bool = false,
+        shareAcrossRepositories: Bool? = nil
     ) {
         self.approved = approved
         self.username = username
         self.secret = secret
         self.saveToKeychain = saveToKeychain
+        self.shareAcrossRepositories = shareAcrossRepositories
     }
 }
 

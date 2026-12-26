@@ -137,6 +137,7 @@ public final class SSHCommandRunner: @unchecked Sendable {
     public func runRawScript(
         _ script: String,
         standardInput: Data? = nil,
+        interactiveInput: Pipe? = nil,
         onOutputLine: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> ProcessOutput {
         try Task.checkCancellation()
@@ -150,19 +151,22 @@ public final class SSHCommandRunner: @unchecked Sendable {
             workingDirectory: nil,
             environment: nil,
             standardInputData: standardInput,
+            interactiveInput: interactiveInput,
             onOutputLine: onOutputLine
         )
 
         if firstOutput.exitCode == 255 && shouldRetryStaleControlSocket(stderr: firstOutput.stderrString) {
             pool.removeSocketIfExists(at: sockPath)
-            return try await ProcessRunner.run(
-                executableURL: sshURL,
-                arguments: args,
-                workingDirectory: nil,
-                environment: nil,
-                standardInputData: standardInput,
-                onOutputLine: onOutputLine
-            )
+            if interactiveInput == nil {
+                return try await ProcessRunner.run(
+                    executableURL: sshURL,
+                    arguments: args,
+                    workingDirectory: nil,
+                    environment: nil,
+                    standardInputData: standardInput,
+                    onOutputLine: onOutputLine
+                )
+            }
         }
 
         return firstOutput
@@ -213,7 +217,7 @@ public final class SSHCommandRunner: @unchecked Sendable {
         return args
     }
 
-    private func shouldRetryStaleControlSocket(stderr: String) -> Bool {
+    func shouldRetryStaleControlSocket(stderr: String) -> Bool {
         let lower = stderr.lowercased()
         let controlIndicators = [
             "control socket",
