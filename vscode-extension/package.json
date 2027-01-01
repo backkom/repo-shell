@@ -1,9 +1,10 @@
 {
   "name": "reposhell",
   "displayName": "RepoShell",
-  "description": "Open RepoShell's Git and SVN update, commit, and log windows from the VS Code Explorer.",
-  "version": "0.1.1",
+  "description": "Open RepoShell's Git and SVN update, commit, and log windows from the VS Code Explorer and editor.",
+  "version": "0.1.3",
   "publisher": "backkom",
+  "icon": "icon.png",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -16,7 +17,7 @@
   "categories": ["SCM Providers"],
   "extensionKind": ["ui"],
   "main": "./extension.js",
-  "files": ["extension.js", "package.nls.json", "package.nls.zh-cn.json", "LICENSE"],
+  "files": ["extension.js", "icon.png", "package.nls.json", "package.nls.zh-cn.json", "LICENSE"],
   "contributes": {
     "commands": [
       { "command": "reposhell.update", "title": "%command.update%", "enablement": "isMac" },
@@ -25,6 +26,16 @@
     ],
     "menus": {
       "explorer/context": [
+        { "command": "reposhell.update", "when": "isMac && resourceScheme == file", "group": "2_reposhell@1" },
+        { "command": "reposhell.commit", "when": "isMac && resourceScheme == file", "group": "2_reposhell@2" },
+        { "command": "reposhell.log", "when": "isMac && resourceScheme == file", "group": "2_reposhell@3" }
+      ],
+      "editor/context": [
+        { "command": "reposhell.update", "when": "isMac && resourceScheme == file", "group": "2_reposhell@1" },
+        { "command": "reposhell.commit", "when": "isMac && resourceScheme == file", "group": "2_reposhell@2" },
+        { "command": "reposhell.log", "when": "isMac && resourceScheme == file", "group": "2_reposhell@3" }
+      ],
+      "editor/title/context": [
         { "command": "reposhell.update", "when": "isMac && resourceScheme == file", "group": "2_reposhell@1" },
         { "command": "reposhell.commit", "when": "isMac && resourceScheme == file", "group": "2_reposhell@2" },
         { "command": "reposhell.log", "when": "isMac && resourceScheme == file", "group": "2_reposhell@3" }

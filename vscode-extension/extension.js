@@ -13,6 +13,18 @@ function activate(context) {
     }
 }
 
+function isUri(value) {
+    return Boolean(value && typeof value.scheme === 'string' && typeof value.fsPath === 'string');
+}
+
+function getActiveTabUri() {
+    const input = vscode.window.tabGroups?.activeTabGroup?.activeTab?.input;
+    if (!input) return undefined;
+    if (isUri(input.uri)) return input.uri;
+    if (isUri(input.modified)) return input.modified;
+    return undefined;
+}
+
 async function run(action, resource, selection) {
     if (process.platform !== 'darwin') {
         await vscode.window.showErrorMessage('RepoShell requires macOS.');
@@ -20,12 +32,15 @@ async function run(action, resource, selection) {
     }
 
     const folders = vscode.workspace.workspaceFolders;
-    const target = resource
+    const selectedUris = Array.isArray(selection) ? selection.filter(isUri) : [];
+    const target = (isUri(resource) ? resource : undefined)
+        ?? selectedUris[0]
         ?? vscode.window.activeTextEditor?.document.uri
+        ?? getActiveTabUri()
         ?? (folders?.length === 1 ? folders[0].uri : undefined);
-    const targets = action !== 'log' && Array.isArray(selection) ? [target, ...selection] : [target];
+    const targets = action !== 'log' && selectedUris.length > 0 ? [target, ...selectedUris] : [target];
     if (targets.some(uri => uri?.scheme !== 'file' || uri.authority)) {
-        await vscode.window.showErrorMessage('RepoShell: Select a local file or folder in the Explorer.');
+        await vscode.window.showErrorMessage('RepoShell: Open or select a local file or folder.');
         return;
     }
 

@@ -58,7 +58,7 @@ xattr -cr /Applications/RepoShell.app
 
 ### 安装 VS Code 扩展
 
-在 VS Code 的资源管理器中右键单击本地文件或文件夹，直接选择 **RepoShell 更新…**、**RepoShell 提交…** 或 **RepoShell 显示日志**。RepoShell 会根据所选路径识别 Git 或 SVN 工作副本。参见 [VS Code 扩展安装和打包说明](vscode-extension/README.md)。
+在 VS Code 的资源管理器、文件编辑器或文件标签页中右键单击本地文件或文件夹，直接选择 **RepoShell 更新…**、**RepoShell 提交…** 或 **RepoShell 显示日志**。RepoShell 会根据所选路径识别 Git 或 SVN 工作副本。参见 [VS Code 扩展安装和打包说明](vscode-extension/README.md)。
 
 ---
 

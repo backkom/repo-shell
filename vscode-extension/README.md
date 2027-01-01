@@ -1,8 +1,8 @@
 # RepoShell for VS Code
 
-在 macOS 上，从 VS Code 的资源管理器打开 RepoShell 的 Git 和 SVN 操作窗口。需要安装包含 VS Code 集成功能的 RepoShell.app，以及 VS Code 1.74 或更新版本。
+在 macOS 上，从 VS Code 的资源管理器、文件编辑器或文件标签页打开 RepoShell 的 Git 和 SVN 操作窗口。需要安装包含 VS Code 集成功能的 RepoShell.app，以及 VS Code 1.74 或更新版本。
 
-在 VS Code 扩展视图的菜单中选择 **从 VSIX 安装…**，选择 `reposhell-0.1.1.vsix`。然后在资源管理器中右键点击本地文件或文件夹，直接选择 **RepoShell 更新…**、**RepoShell 提交…** 或 **RepoShell 显示日志**。RepoShell 根据右键选中路径所属的工作副本自动选择 Git 或 SVN 操作。
+在 VS Code 扩展视图的菜单中选择 **从 VSIX 安装…**，选择 `reposhell-0.1.3.vsix`。然后在资源管理器、文件编辑器或文件标签页中右键点击本地文件或文件夹，直接选择 **RepoShell 更新…**、**RepoShell 提交…** 或 **RepoShell 显示日志**。RepoShell 根据右键选中路径所属的工作副本自动选择 Git 或 SVN 操作。
 
 | 菜单 | Git | SVN |
 | --- | --- | --- |
